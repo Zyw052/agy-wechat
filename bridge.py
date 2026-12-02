@@ -586,6 +586,17 @@ class Bridge:
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
         self.state = State(cfg)
+        # Migration/robustness: if we already know a live chat, use it as the
+        # fallback target immediately after a restart (before the next message).
+        if not self.state.last_active_chat and self.state.context_tokens:
+            self.state.last_active_chat = max(
+                self.state.context_tokens,
+                key=lambda u: self.state.last_token_ts.get(u, 0.0),
+            )
+            self.state.last_active_ts = self.state.last_token_ts.get(
+                self.state.last_active_chat, time.time()
+            )
+            self.state.save()
         self.client = ILinkClient(cfg)
         self.whitelist = {str(x) for x in cfg.get("whitelist", [])}
         self.agy_bin = str(cfg.get("agy_bin", "/root/.local/bin/agy"))
