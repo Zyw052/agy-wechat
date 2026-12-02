@@ -1,0 +1,39 @@
+# Secrets / credentials — never commit
+.env
+.env.*
+*.env
+secrets/
+secrets.json
+secret.*
+config.json
+state.json
+.callback_token
+*token*
+*cookie*
+*.pem
+*.key
+
+# Logs and runtime data
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.pid
+*.bak
+*.bak.*
+*.bak*
+*.tmp
+
+# Python / virtualenvs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/
