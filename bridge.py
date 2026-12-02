@@ -19,11 +19,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
 import random
 import re
+import secrets
 import signal
 import sys
 import time
@@ -32,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+from aiohttp import web
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -44,6 +47,11 @@ SESSION_EXPIRED_RETS = {-14}
 SEND_RETRYABLE_RETS = {-2}
 OUTBOUND_WINDOW_SECONDS = 24 * 3600
 SESSION_EXPIRED_BACKOFF = 300.0
+
+CALLBACK_HOST = "127.0.0.1"
+DEFAULT_CALLBACK_PORT = 18799
+CALLBACK_TOKEN_PATH = BASE_DIR / ".callback_token"
+CALLBACK_LOG_TAIL_LINES = 25
 
 EFFORT_CHOICES = {"low", "medium", "high", "xhigh", "max"}
 EFFORT_CN = {"low": "低", "medium": "中", "high": "高", "xhigh": "超高", "max": "最高"}
@@ -144,6 +152,11 @@ class State:
         }
         self.model = str(raw.get("model") or "").strip()
         self.effort = str(raw.get("effort") or "").strip()
+        self.last_active_chat = str(raw.get("last_active_chat") or "").strip()
+        try:
+            self.last_active_ts = float(raw.get("last_active_ts") or 0)
+        except (TypeError, ValueError):
+            self.last_active_ts = 0.0
         recent = raw.get("recent_conversations")
         self.recent_conversations: list[dict[str, str]] = (
             [
@@ -168,6 +181,8 @@ class State:
                 "outbound_24h": self.outbound_24h,
                 "model": self.model,
                 "effort": self.effort,
+                "last_active_chat": self.last_active_chat,
+                "last_active_ts": self.last_active_ts,
                 "recent_conversations": self.recent_conversations,
                 "updated_at": int(time.time()),
             },
@@ -575,9 +590,82 @@ class Bridge:
         self.whitelist = {str(x) for x in cfg.get("whitelist", [])}
         self.agy_bin = str(cfg.get("agy_bin", "/root/.local/bin/agy"))
         self.agy_cwd = str(cfg.get("agy_cwd", "/root"))
-        self.agy_timeout = float(cfg.get("agy_timeout_seconds", 900))
+        # Widened single-turn budget: long OpenCode jobs are expected now.
+        self.agy_timeout = max(300.0, float(cfg.get("agy_timeout_seconds", 3600) or 3600))
+        self.callback_wake_timeout = max(
+            30.0, float(os.environ.get("AGY_CALLBACK_WAKE_TIMEOUT", "150") or 150)
+        )
+        self.callback_lock_wait = max(
+            1.0, float(os.environ.get("AGY_CALLBACK_LOCK_WAIT", "15") or 15)
+        )
+        self.callback_port = int(
+            os.environ.get("AGY_CALLBACK_PORT")
+            or cfg.get("callback_port")
+            or DEFAULT_CALLBACK_PORT
+        )
+        self.callback_token_path = Path(
+            os.environ.get("AGY_CALLBACK_TOKEN_FILE") or str(CALLBACK_TOKEN_PATH)
+        )
+        self._callback_token = self._load_or_create_callback_token()
+        self._callback_runner: web.AppRunner | None = None
+        self._callback_port_actual = 0
+        # Per-chat serial queues: one worker per chat, strict FIFO.
+        self._queues: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        self._workers: dict[str, asyncio.Task[None]] = {}
+        # Global agy process lock: never run two `agy -p` at the same time.
+        self._agy_lock = asyncio.Lock()
         self._lock = asyncio.Lock()
         self._stop = asyncio.Event()
+
+    # -- per-chat serial queue ---------------------------------------------
+
+    @staticmethod
+    def _queue_key_for_message(msg: dict[str, Any]) -> str:
+        user_id = str(msg.get("from_user_id", "")).strip()
+        return user_id or "__unknown__"
+
+    def _ensure_worker(self, key: str) -> asyncio.Queue[dict[str, Any]]:
+        queue = self._queues.get(key)
+        if queue is None:
+            queue = asyncio.Queue()
+            self._queues[key] = queue
+            self._workers[key] = asyncio.create_task(self._worker(key, queue))
+        return queue
+
+    async def _worker(self, key: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        while not self._stop.is_set():
+            job = await queue.get()
+            try:
+                if job.get("kind") == "callback":
+                    await self._handle_callback_job(job["payload"])
+                else:
+                    await self.handle(job["msg"])
+            except asyncio.CancelledError:
+                queue.task_done()
+                raise
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("queued job failed chat=%s: %s", key, exc)
+            finally:
+                queue.task_done()
+
+    async def enqueue_message(self, msg: dict[str, Any]) -> None:
+        key = self._queue_key_for_message(msg)
+        self._ensure_worker(key).put_nowait({"kind": "message", "msg": msg})
+
+    async def enqueue_callback(self, payload: dict[str, Any]) -> str:
+        key = (
+            str(payload.get("chat_id") or "").strip()
+            or self.state.last_active_chat
+            or "__callback__"
+        )
+        self._ensure_worker(key).put_nowait({"kind": "callback", "payload": payload})
+        LOG.info(
+            "callback job enqueued job_id=%s chat=%s workers=%d",
+            payload.get("job_id"),
+            key,
+            len(self._workers),
+        )
+        return key
 
     def build_agy_args(self, prompt: str, conversation_id: str | None) -> list[str]:
         args = [self.agy_bin, "-p", prompt, "--output-format", "json"]
@@ -589,8 +677,14 @@ class Bridge:
             args += ["--conversation", conversation_id]
         return args
 
-    async def run_agy(self, prompt: str, conversation_id: str | None) -> dict[str, Any]:
+    async def run_agy(
+        self,
+        prompt: str,
+        conversation_id: str | None,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         args = self.build_agy_args(prompt, conversation_id)
+        turn_timeout = self.agy_timeout if timeout is None else timeout
         proc = await asyncio.create_subprocess_exec(
             *args,
             cwd=self.agy_cwd,
@@ -600,7 +694,7 @@ class Bridge:
         )
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=self.agy_timeout
+                proc.communicate(), timeout=turn_timeout
             )
         except asyncio.TimeoutError:
             proc.kill()
@@ -962,6 +1056,10 @@ class Bridge:
         if not token:
             LOG.warning("no context token for whitelisted user %s", user_id)
             return
+        # Remember the last live chat so job callbacks are never lost.
+        self.state.last_active_chat = user_id
+        self.state.last_active_ts = time.time()
+        self.state.save()
 
         texts: list[str] = []
         media_paths: list[str] = []
@@ -1002,9 +1100,12 @@ class Bridge:
             if await self.dispatch_command(user_id, cmd, arg):
                 return
 
-        async with self._lock:
+        # Global agy lock (not the state lock) guarantees no overlapping
+        # `agy -p` processes even across different chats.
+        async with self._agy_lock:
             async with TypingSession(self.client, user_id, token):
                 result = await self.run_agy(text, self.state.conversation_id)
+        async with self._lock:
             conv_id = str(result.get("conversation_id") or "").strip()
             if conv_id and conv_id != self.state.conversation_id:
                 self.state.conversation_id = conv_id
@@ -1017,6 +1118,203 @@ class Bridge:
             await self.send_or_queue_image(user_id, image_path, response)
         else:
             await self.reply(user_id, response)
+
+    # -- loopback callback server ------------------------------------------
+
+    def _load_or_create_callback_token(self) -> str:
+        path = self.callback_token_path
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            token = ""
+        except OSError as exc:
+            LOG.error("cannot read callback token %s: %s", path, exc)
+            token = ""
+        if not token:
+            token = secrets.token_urlsafe(32)
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(path.suffix + ".tmp")
+                tmp.write_text(token + "\n", encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+                LOG.info("generated callback token at %s", path)
+            except OSError as exc:
+                LOG.error("cannot persist callback token %s: %s", path, exc)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return token
+
+    def _authorized(self, request: web.Request) -> bool:
+        token = request.headers.get("X-Callback-Token", "").strip()
+        if not token:
+            auth = request.headers.get("Authorization", "").strip()
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+        return bool(token) and hmac.compare_digest(token, self._callback_token)
+
+    async def _http_health(self, _request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "ok": True,
+                "service": "agy-wechat",
+                "workers": len(self._workers),
+                "agy_busy": self._agy_lock.locked(),
+                "last_active_chat": bool(self.state.last_active_chat),
+            }
+        )
+
+    async def _http_job_done(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            LOG.warning("callback rejected: bad/missing token from %s", request.remote)
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        try:
+            payload = await request.json()
+        except Exception:  # noqa: BLE001
+            return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+        job = self._normalize_callback_payload(payload)
+        chat = await self.enqueue_callback(job)
+        return web.json_response(
+            {"ok": True, "queued": True, "job_id": job["job_id"], "chat": chat},
+            status=202,
+        )
+
+    @staticmethod
+    def _normalize_callback_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        def _int_or_none(value: Any) -> int | None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+
+        try:
+            elapsed = float(payload.get("elapsed") or 0)
+        except (TypeError, ValueError):
+            elapsed = 0.0
+        summary = str(payload.get("summary") or "").strip()
+        if len(summary) > 6000:
+            summary = summary[-6000:]
+        return {
+            "job_id": str(payload.get("job_id") or f"job-{uuid.uuid4().hex[:10]}").strip(),
+            "exit_code": _int_or_none(payload.get("exit_code")),
+            "elapsed": elapsed,
+            "log_path": str(payload.get("log_path") or "").strip(),
+            "summary": summary,
+            "chat_id": str(payload.get("chat_id") or "").strip(),
+        }
+
+    async def start_callback_server(self, port: int | None = None) -> int:
+        app = web.Application()
+        app.router.add_get("/healthz", self._http_health)
+        app.router.add_post("/internal/job-done", self._http_job_done)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        bind_port = self.callback_port if port is None else int(port)
+        site = web.TCPSite(runner, CALLBACK_HOST, bind_port)
+        await site.start()
+        actual = bind_port
+        server = getattr(site, "_server", None)
+        sockets = getattr(server, "sockets", None) if server is not None else None
+        if sockets:
+            try:
+                actual = int(sockets[0].getsockname()[1])
+            except (OSError, IndexError, TypeError):
+                pass
+        self._callback_runner = runner
+        self._callback_port_actual = actual
+        LOG.info(
+            "callback server listening on http://%s:%d/internal/job-done (token file %s)",
+            CALLBACK_HOST,
+            actual,
+            self.callback_token_path,
+        )
+        return actual
+
+    async def stop_callback_server(self) -> None:
+        if self._callback_runner is not None:
+            await self._callback_runner.cleanup()
+            self._callback_runner = None
+
+    @staticmethod
+    def _callback_prompt(job: dict[str, Any]) -> str:
+        code = job.get("exit_code")
+        outcome = "成功" if code == 0 else ("失败" if code is not None else "未知")
+        summary = job.get("summary") or "（无摘要）"
+        return (
+            "【系统回调｜后台任务完成】\n"
+            "这是内部系统消息，不是用户发言。请用简洁中文向用户汇报，"
+            "不要提及本系统消息，也不要开启新任务。\n"
+            f"任务ID: {job.get('job_id')}\n"
+            f"退出码: {code if code is not None else '未知'}（{outcome}）\n"
+            f"耗时: {job.get('elapsed', 0):.1f}s\n"
+            f"日志: {job.get('log_path') or '（无）'}\n"
+            "日志末尾摘要:\n"
+            f"{summary}\n\n"
+            "请输出 3-6 行中文结论；若失败，补一句关键错误与建议的下一步。"
+        )
+
+    @staticmethod
+    def _raw_callback_report(job: dict[str, Any]) -> str:
+        code = job.get("exit_code")
+        outcome = "成功" if code == 0 else ("失败" if code is not None else "未知")
+        summary = (job.get("summary") or "（无摘要）").strip()
+        if len(summary) > 1500:
+            summary = summary[-1500:]
+        lines = [
+            "【后台任务完成】",
+            f"任务: {job.get('job_id')}",
+            f"结果: {outcome}（exit {code if code is not None else '未知'}）",
+            f"耗时: {job.get('elapsed', 0):.1f}s",
+        ]
+        if job.get("log_path"):
+            lines.append(f"日志: {job['log_path']}")
+        lines.append("摘要:")
+        lines.append(summary)
+        return "\n".join(lines)
+
+    async def _handle_callback_job(self, job: dict[str, Any]) -> None:
+        target = str(job.get("chat_id") or "").strip() or self.state.last_active_chat
+        if not target:
+            LOG.warning("callback job %s has no target chat; result dropped", job.get("job_id"))
+            return
+        woke = False
+        try:
+            await asyncio.wait_for(self._agy_lock.acquire(), timeout=self.callback_lock_wait)
+        except asyncio.TimeoutError:
+            LOG.warning(
+                "callback job %s: agy busy >%.0fs; using direct fallback",
+                job.get("job_id"),
+                self.callback_lock_wait,
+            )
+        else:
+            try:
+                result = await self.run_agy(
+                    self._callback_prompt(job),
+                    self.state.conversation_id,
+                    timeout=self.callback_wake_timeout,
+                )
+                response = str(result.get("response") or "").strip()
+                if result.get("status") not in ("ERROR", "TIMEOUT") and response:
+                    await self.reply(target, response)
+                    woke = True
+                else:
+                    LOG.warning(
+                        "callback job %s: agy wake failed status=%s",
+                        job.get("job_id"),
+                        result.get("status"),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("callback job %s: agy wake error: %s", job.get("job_id"), exc)
+            finally:
+                if self._agy_lock.locked():
+                    self._agy_lock.release()
+        if not woke:
+            LOG.info("callback job %s: direct fallback push to %s", job.get("job_id"), target)
+            await self.reply(target, self._raw_callback_report(job))
 
     async def poll_loop(self) -> None:
         backoff = 2.0
@@ -1066,9 +1364,9 @@ class Bridge:
                         break
                     if isinstance(msg, dict):
                         try:
-                            await self.handle(msg)
+                            await self.enqueue_message(msg)
                         except Exception as exc:  # noqa: BLE001
-                            LOG.exception("handle message failed: %s", exc)
+                            LOG.exception("enqueue message failed: %s", exc)
             self.state.save()
 
     async def run(self) -> None:
@@ -1085,8 +1383,18 @@ class Bridge:
             sum(len(v) for v in self.state.pending_replies.values()),
         )
         try:
+            await self.start_callback_server()
+        except Exception as exc:  # noqa: BLE001
+            LOG.error("callback server failed to start (WeChat still works): %s", exc)
+        try:
             await self.poll_loop()
         finally:
+            self._stop.set()
+            for task in list(self._workers.values()):
+                task.cancel()
+            if self._workers:
+                await asyncio.gather(*self._workers.values(), return_exceptions=True)
+            await self.stop_callback_server()
             await self.client.close()
             self.state.save()
             LOG.info("agy-wechat stopped")
