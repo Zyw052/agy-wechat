@@ -1,0 +1,22 @@
+# Copy to /etc/systemd/system/agy-wechat.service and adjust user/paths.
+[Unit]
+Description=agy-wechat iLink bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agy
+Group=agy
+WorkingDirectory=/opt/agy-wechat
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/agy-wechat.env
+ExecStart=/usr/bin/python3 /opt/agy-wechat/bridge.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+# Keep runtime state writable by the service user only.
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

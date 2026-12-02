@@ -1,0 +1,15 @@
+{
+  "token": "REPLACE_WITH_BOT_TOKEN",
+  "base_url": "https://ilinkai.weixin.qq.com",
+  "cdn_base_url": "https://novac2c.cdn.weixin.qq.com/c2c",
+  "account_id": "",
+  "channel_version": "3.0.1",
+  "long_poll_timeout_ms": 35000,
+  "api_timeout_ms": 120000,
+  "typing_enable": true,
+  "whitelist": [],
+  "agy_bin": "",
+  "agy_cwd": "",
+  "proxy": "",
+  "no_proxy": "127.0.0.1,localhost,::1"
+}

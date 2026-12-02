@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Standalone iLink <-> agy bridge for WeChat bot agy-Vivian.
+"""Standalone iLink (openclaw-weixin / WeChat bot) <-> agy bridge.
 
 Resilience features:
 - Pending reply queue: unsent replies (ret=-2 / send failure) are persisted
   per-user in state.json and flushed on the user's next inbound message.
 - Session expiry (ret=-14): clear ERROR log + 5-minute clean backoff.
-- Protocol tracking: iLink-App-Id header, per-user last_token_ts and 24h
-  outbound counter exposed via /状态.
-- Basic media: inbound CDN download + AES decrypt to /tmp/agy-wechat-media/,
-  outbound image upload via getuploadurl + CDN (text fallback on failure).
+- Protocol tracking: iLink-App-Id / iLink-App-ClientVersion headers, official
+  semver channel_version, per-user last_token_ts and 24h outbound counter.
+- Media: official AES-128-ECB+PKCS7 CDN upload/download for image/file/voice/
+  video, with configurable media directory and text fallback on failure.
 - Structured slash commands: /help /status /usage /model /effort /compact
   /new /list /switch (plus /状态 /新会话 aliases) with model/effort persisted
   in state.json and passed to agy -p.
@@ -16,6 +16,7 @@ Resilience features:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
 import hashlib
@@ -26,12 +27,15 @@ import os
 import random
 import re
 import secrets
+import shutil
 import signal
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 import aiohttp
 from aiohttp import web
@@ -39,19 +43,40 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.json"
-STATE_PATH = BASE_DIR / "state.json"
+CONFIG_PATH = Path(
+    os.environ.get("AGY_WECHAT_CONFIG") or str(BASE_DIR / "config.json")
+)
+STATE_PATH = Path(os.environ.get("AGY_WECHAT_STATE") or str(BASE_DIR / "state.json"))
 
-MEDIA_DIR = Path("/tmp/agy-wechat-media")
+# Resolved lazily per-client via config/env; this module default is portable.
+MEDIA_DIR = Path(
+    os.environ.get("AGY_WECHAT_MEDIA_DIR")
+    or str(Path(tempfile.gettempdir()) / "agy-wechat-media")
+)
 SESSION_EXPIRED_RETS = {-14}
 SEND_RETRYABLE_RETS = {-2}
 OUTBOUND_WINDOW_SECONDS = 24 * 3600
-SESSION_EXPIRED_BACKOFF = 300.0
+# Official openclaw-weixin behavior: a -14 stale-token response pauses polls 1h.
+SESSION_EXPIRED_BACKOFF = 3600.0
 
 CALLBACK_HOST = "127.0.0.1"
 DEFAULT_CALLBACK_PORT = 18799
 CALLBACK_TOKEN_PATH = BASE_DIR / ".callback_token"
 CALLBACK_LOG_TAIL_LINES = 25
+
+# Official iLink / openclaw-weixin protocol defaults.
+APP_ID = "bot"
+BOT_AGENT = "agy-wechat/3.0.1"
+DEFAULT_CHANNEL_VERSION = "3.0.1"
+DEFAULT_ILINK_BOT_TYPE = "3"
+FIXED_LOGIN_BASE_URL = "https://ilinkai.weixin.qq.com"
+DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+DEFAULT_LONG_POLL_TIMEOUT_MS = 35000
+QR_LONG_POLL_TIMEOUT_MS = 35000
+MEDIA_MAX_BYTES = 100 * 1024 * 1024
+UPLOAD_MAX_ATTEMPTS = 3
+QR_MAX_REFRESH_COUNT = 3
+VERSION_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)")
 
 EFFORT_CHOICES = {"low", "medium", "high", "xhigh", "max"}
 EFFORT_CN = {"low": "低", "medium": "中", "high": "高", "xhigh": "超高", "max": "最高"}
@@ -105,8 +130,155 @@ def save_json_atomic(path: Path, data: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# AES helpers (CDN media encrypt/decrypt, CBC + PKCS7)
+# Protocol helpers (version, route tag, config/env resolution)
 # ---------------------------------------------------------------------------
+
+def normalize_channel_version(value: str | None) -> str:
+    """Return the official M.m.p prefix of a version string."""
+    match = VERSION_RE.match(str(value or "").strip())
+    if not match:
+        return DEFAULT_CHANNEL_VERSION
+    major, minor, patch = (min(int(part), 255) for part in match.groups())
+    return f"{major}.{minor}.{patch}"
+
+
+def encode_client_version(version: str | None) -> int:
+    """Encode M.m.p as the official 0x00MMNNPP uint32."""
+    match = VERSION_RE.match(str(version or "").strip())
+    if not match:
+        return 0
+    major, minor, patch = (int(part) & 0xFF for part in match.groups())
+    return (major << 16) | (minor << 8) | patch
+
+
+def encode_client_version_header(version: str | None) -> str:
+    """iLink-App-ClientVersion is the decimal string of 0x00MMNNPP."""
+    return str(encode_client_version(version))
+
+
+def resolve_route_tag(cfg: dict[str, Any]) -> str:
+    return str(
+        cfg.get("sk_route_tag")
+        or cfg.get("route_tag")
+        or os.environ.get("AGY_SK_ROUTE_TAG")
+        or ""
+    ).strip()
+
+
+def route_tag_value(tag: str) -> str:
+    tag = str(tag or "").strip()
+    if not tag:
+        return ""
+    return tag if tag.startswith("g") else f"g{tag}"
+
+
+def append_route_tag(url: str, tag: str) -> str:
+    """Append the official `_cradle_hostname=g<tag>` query parameter."""
+    value = route_tag_value(tag)
+    if not value:
+        return url
+    parsed = urlparse(url)
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query["_cradle_hostname"] = value
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+def resolve_agy_bin(cfg: dict[str, Any]) -> str:
+    """Resolve agy dynamically: config > env > PATH > ~/.local/bin/agy."""
+    configured = str(cfg.get("agy_bin") or "").strip()
+    if configured:
+        return configured
+    env_value = str(os.environ.get("AGY_BIN") or "").strip()
+    if env_value:
+        return env_value
+    found = shutil.which("agy")
+    if found:
+        return found
+    return str(Path.home() / ".local" / "bin" / "agy")
+
+
+def resolve_agy_cwd(cfg: dict[str, Any]) -> str:
+    configured = str(cfg.get("agy_cwd") or "").strip()
+    if configured:
+        return configured
+    env_value = str(os.environ.get("AGY_CWD") or "").strip()
+    if env_value:
+        return env_value
+    return str(Path.home())
+
+
+def resolve_media_dir(cfg: dict[str, Any]) -> Path:
+    configured = str(cfg.get("media_dir") or "").strip()
+    if configured:
+        return Path(configured)
+    env_value = str(os.environ.get("AGY_WECHAT_MEDIA_DIR") or "").strip()
+    if env_value:
+        return Path(env_value)
+    return MEDIA_DIR
+
+
+def resolve_proxy(cfg: dict[str, Any]) -> str:
+    configured = str(cfg.get("proxy") or "").strip()
+    if configured:
+        return configured
+    return str(os.environ.get("AGY_PROXY") or "").strip()
+
+
+def normalize_base_url(value: str | None, fallback: str = FIXED_LOGIN_BASE_URL) -> str:
+    base = str(value or "").strip().rstrip("/")
+    if not base:
+        return fallback.rstrip("/")
+    if not re.match(r"^https?://", base, re.IGNORECASE):
+        base = "https://" + base
+    return base.rstrip("/")
+
+
+# ---------------------------------------------------------------------------
+# AES helpers (official CDN media: AES-128-ECB + PKCS7; CBC kept for legacy)
+# ---------------------------------------------------------------------------
+
+def aes_ecb_padded_size(plaintext_size: int) -> int:
+    """Official aesEcbPaddedSize: ceil((n + 1) / 16) * 16."""
+    if plaintext_size < 0:
+        raise ValueError("plaintext_size must be non-negative")
+    return ((plaintext_size // 16) + 1) * 16
+
+
+def aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
+    if len(key) != 16:
+        raise ValueError("AES-128 key must be 16 bytes")
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(data) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    return encryptor.update(padded) + encryptor.finalize()
+
+
+def aes_ecb_decrypt(data: bytes, key: bytes) -> bytes:
+    if len(key) != 16:
+        raise ValueError("AES-128 key must be 16 bytes")
+    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    plain = decryptor.update(data) + decryptor.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    return unpadder.update(plain) + unpadder.finalize()
+
+
+def decode_media_key(value: str) -> bytes:
+    """Decode official hex keys and legacy base64 keys (16 raw or 32 hex)."""
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("empty media key")
+    if re.fullmatch(r"[0-9a-fA-F]{32}", raw):
+        return bytes.fromhex(raw)
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"invalid media key encoding: {exc}") from exc
+    if len(decoded) == 16:
+        return decoded
+    if len(decoded) == 32 and re.fullmatch(rb"[0-9a-fA-F]{32}", decoded):
+        return bytes.fromhex(decoded.decode("ascii"))
+    raise ValueError(f"media key must decode to 16 bytes or 32 hex chars, got {len(decoded)}")
+
 
 def aes_cbc_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
     decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
@@ -224,11 +396,23 @@ class State:
 
 class ILinkClient:
     def __init__(self, cfg: dict[str, Any]) -> None:
-        self.base_url = str(cfg["base_url"]).rstrip("/")
-        self.cdn_base_url = str(cfg.get("cdn_base_url", "")).rstrip("/")
+        self.base_url = normalize_base_url(cfg["base_url"])
+        self.cdn_base_url = normalize_base_url(
+            cfg.get("cdn_base_url") or DEFAULT_CDN_BASE_URL, DEFAULT_CDN_BASE_URL
+        )
         self.token = str(cfg["token"])
         self.api_timeout = max(10.0, int(cfg.get("api_timeout_ms", 120000)) / 1000)
-        self.long_poll_timeout = max(5.0, int(cfg.get("long_poll_timeout_ms", 35000)) / 1000)
+        self.long_poll_timeout = max(
+            5.0, int(cfg.get("long_poll_timeout_ms", DEFAULT_LONG_POLL_TIMEOUT_MS)) / 1000
+        )
+        self.channel_version = normalize_channel_version(
+            str(cfg.get("channel_version") or DEFAULT_CHANNEL_VERSION)
+        )
+        self.client_version_header = encode_client_version_header(self.channel_version)
+        self.app_id = str(cfg.get("ilink_app_id") or APP_ID)
+        self.bot_agent = str(cfg.get("bot_agent") or BOT_AGENT)
+        self.route_tag = resolve_route_tag(cfg)
+        self.media_dir = resolve_media_dir(cfg)
         self._session: aiohttp.ClientSession | None = None
         self._typing_tickets: dict[str, tuple[str, float]] = {}
 
@@ -244,22 +428,47 @@ class ILinkClient:
             await self._session.close()
         self._session = None
 
+    def app_headers(self) -> dict[str, str]:
+        headers = {
+            "iLink-App-Id": self.app_id,
+            "iLink-App-ClientVersion": self.client_version_header,
+        }
+        if self.route_tag:
+            headers["SKRouteTag"] = self.route_tag
+        return headers
+
     def headers(self) -> dict[str, str]:
-        return {
+        """Headers for authenticated JSON POST requests."""
+        headers = {
             "Content-Type": "application/json",
             "AuthorizationType": "ilink_bot_token",
             "Authorization": f"Bearer {self.token}",
-            "iLink-App-Id": "bot",
             "X-WECHAT-UIN": base64.b64encode(
                 str(random.getrandbits(32)).encode("utf-8")
             ).decode("utf-8"),
         }
+        headers.update(self.app_headers())
+        return headers
 
     def cdn_headers(self) -> dict[str, str]:
+        return {"Content-Type": "application/octet-stream"}
+
+    def base_info(self) -> dict[str, str]:
         return {
-            "Content-Type": "application/octet-stream",
-            "iLink-App-Id": "bot",
+            "channel_version": self.channel_version,
+            "bot_agent": self.bot_agent,
         }
+
+    def set_long_poll_timeout_ms(self, value: Any) -> bool:
+        """Honor server-returned longpolling_timeout_ms when sane."""
+        try:
+            ms = int(value)
+        except (TypeError, ValueError):
+            return False
+        if ms <= 0:
+            return False
+        self.long_poll_timeout = max(1.0, ms / 1000)
+        return True
 
     async def request(
         self,
@@ -269,11 +478,13 @@ class ILinkClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         sess = await self.session()
-        url = f"{self.base_url}/{endpoint.lstrip('/')}"
+        url = append_route_tag(f"{self.base_url}/{endpoint.lstrip('/')}", self.route_tag)
         req_timeout = timeout if timeout is not None else self.api_timeout
+        body = dict(payload)
+        body.setdefault("base_info", self.base_info())
         async with sess.post(
             url,
-            json=payload,
+            json=body,
             headers=self.headers(),
             timeout=aiohttp.ClientTimeout(total=req_timeout),
         ) as resp:
@@ -290,12 +501,18 @@ class ILinkClient:
     async def get_updates(self, sync_buf: str) -> dict[str, Any]:
         return await self.request(
             "ilink/bot/getupdates",
-            {
-                "base_info": {"channel_version": "agy-standalone"},
-                "get_updates_buf": sync_buf,
-            },
+            {"get_updates_buf": sync_buf},
             timeout=self.long_poll_timeout + 15,
         )
+
+    async def notify(self, endpoint: str) -> dict[str, Any]:
+        return await self.request(endpoint, {}, timeout=10)
+
+    async def notify_start(self) -> dict[str, Any]:
+        return await self.notify("ilink/bot/msg/notifystart")
+
+    async def notify_stop(self) -> dict[str, Any]:
+        return await self.notify("ilink/bot/msg/notifystop")
 
     async def send_text(self, user_id: str, text: str, context_token: str) -> bool:
         if not text:
@@ -306,7 +523,6 @@ class ILinkClient:
         data = await self.request(
             "ilink/bot/sendmessage",
             {
-                "base_info": {"channel_version": "agy-standalone"},
                 "msg": {
                     "from_user_id": "",
                     "to_user_id": user_id,
@@ -336,16 +552,23 @@ class ILinkClient:
 
     # -- inbound media ------------------------------------------------------
 
-    async def download_media(self, media: dict[str, Any], *, dest_name: str) -> Path | None:
-        url = ""
-        for key in ("cdn_url", "url", "download_url", "file_url"):
-            url = str(media.get(key, "")).strip()
+    def _media_download_url(self, media: dict[str, Any]) -> str:
+        ref = media.get("media") if isinstance(media.get("media"), dict) else media
+        for key in ("full_url", "cdn_url", "url", "download_url", "file_url"):
+            url = str(ref.get(key, "") or media.get(key, "")).strip()
             if url:
-                break
-        if not url and self.cdn_base_url:
+                return url
+        param = str(ref.get("encrypt_query_param") or media.get("encrypt_query_param") or "").strip()
+        if param and self.cdn_base_url:
+            return f"{self.cdn_base_url}/download?encrypted_query_param={quote(param)}"
+        if self.cdn_base_url:
             file_id = str(media.get("file_id") or media.get("cdn_file_id") or "").strip()
             if file_id:
-                url = f"{self.cdn_base_url}/{file_id.lstrip('/')}"
+                return f"{self.cdn_base_url}/{file_id.lstrip('/')}"
+        return ""
+
+    async def download_media(self, media: dict[str, Any], *, dest_name: str) -> Path | None:
+        url = self._media_download_url(media)
         if not url:
             LOG.warning("media item has no CDN url")
             return None
@@ -361,18 +584,30 @@ class ILinkClient:
         except Exception as exc:  # noqa: BLE001
             LOG.warning("CDN download failed: %s", exc)
             return None
-        aes_key_b64 = str(media.get("aes_key", "")).strip()
-        if aes_key_b64:
+        if len(blob) > MEDIA_MAX_BYTES:
+            LOG.warning("media too large (%d bytes); skipping", len(blob))
+            return None
+        ref = media.get("media") if isinstance(media.get("media"), dict) else media
+        key_value = str(
+            media.get("aeskey")
+            or ref.get("aes_key")
+            or media.get("aes_key")
+            or ""
+        ).strip()
+        if key_value:
             try:
-                key = base64.b64decode(aes_key_b64)
-                iv_b64 = str(media.get("iv", "")).strip()
-                iv = base64.b64decode(iv_b64) if iv_b64 else bytes(16)
-                blob = aes_cbc_decrypt(blob, key, iv)
+                key = decode_media_key(key_value)
+                legacy_iv = str(media.get("iv") or ref.get("iv") or "").strip()
+                if legacy_iv:
+                    blob = aes_cbc_decrypt(blob, key, decode_media_key(legacy_iv))
+                else:
+                    blob = aes_ecb_decrypt(blob, key)
             except Exception as exc:  # noqa: BLE001
                 LOG.warning("CDN AES decrypt failed (%s); saving raw payload", exc)
-        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        media_dir = self.media_dir
+        media_dir.mkdir(parents=True, exist_ok=True)
         safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", dest_name)[:80] or f"media_{int(time.time())}"
-        dest = MEDIA_DIR / f"{int(time.time())}_{uuid.uuid4().hex[:6]}_{safe_name}"
+        dest = media_dir / f"{int(time.time())}_{uuid.uuid4().hex[:6]}_{safe_name}"
         dest.write_bytes(blob)
         try:
             os.chmod(dest, 0o600)
@@ -383,56 +618,150 @@ class ILinkClient:
 
     # -- outbound media -----------------------------------------------------
 
-    async def send_image(self, user_id: str, image_path: str | Path, context_token: str) -> bool:
+    @staticmethod
+    def media_type_for_path(path: Path) -> int:
+        """Official UploadMediaType: 1 image, 2 video, 3 file, 4 voice."""
+        suffix = path.suffix.lower()
+        if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic"}:
+            return 1
+        if suffix in {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}:
+            return 2
+        if suffix in {".silk", ".amr", ".mp3", ".wav", ".ogg", ".m4a", ".aac"}:
+            return 4
+        return 3
+
+    async def _upload_to_cdn(
+        self,
+        ciphertext: bytes,
+        *,
+        upload_full_url: str,
+        upload_param: str,
+        filekey: str,
+    ) -> str:
+        url = upload_full_url.strip()
+        if not url and upload_param:
+            url = (
+                f"{self.cdn_base_url}/upload?encrypted_query_param="
+                f"{quote(upload_param)}&filekey={quote(filekey)}"
+            )
+        if not url:
+            raise RuntimeError("getuploadurl returned no upload_full_url/upload_param")
+        last_error: Exception | None = None
+        for attempt in range(1, UPLOAD_MAX_ATTEMPTS + 1):
+            try:
+                sess = await self.session()
+                async with sess.post(
+                    url,
+                    data=ciphertext,
+                    headers=self.cdn_headers(),
+                    timeout=aiohttp.ClientTimeout(total=120),
+                ) as resp:
+                    if 400 <= resp.status < 500:
+                        body = await resp.text()
+                        raise RuntimeError(
+                            f"CDN upload client error {resp.status}: {body[:200]}"
+                        )
+                    if resp.status != 200:
+                        raise RuntimeError(f"CDN upload server error {resp.status}")
+                    param = resp.headers.get("x-encrypted-param", "").strip()
+                    if param:
+                        return param
+                    raise RuntimeError("CDN upload missing x-encrypted-param")
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if "client error" in str(exc):
+                    raise
+                LOG.warning(
+                    "CDN upload attempt %d/%d failed: %s",
+                    attempt,
+                    UPLOAD_MAX_ATTEMPTS,
+                    exc,
+                )
+        raise last_error or RuntimeError("CDN upload failed")
+
+    async def send_media(
+        self,
+        user_id: str,
+        media_path: str | Path,
+        context_token: str,
+        *,
+        media_type: int | None = None,
+    ) -> bool:
         if not context_token:
-            LOG.warning("no context_token for %s; cannot send image", user_id)
+            LOG.warning("no context_token for %s; cannot send media", user_id)
             return False
         try:
-            path = Path(image_path)
+            path = Path(media_path)
             raw = path.read_bytes()
-            key = os.urandom(16)
-            iv = os.urandom(16)
-            blob = aes_cbc_encrypt(raw, key, iv)
-            md5 = hashlib.md5(raw).hexdigest()
+            rawsize = len(raw)
+            rawfilemd5 = hashlib.md5(raw).hexdigest()
+            filesize = aes_ecb_padded_size(rawsize)
+            filekey = uuid.uuid4().hex
+            aeskey = os.urandom(16)
+            aeskey_hex = aeskey.hex()
+            ciphertext = aes_ecb_encrypt(raw, aeskey)
+            resolved_type = int(media_type or self.media_type_for_path(path))
             data = await self.request(
                 "ilink/bot/getuploadurl",
                 {
-                    "base_info": {"channel_version": "agy-standalone"},
-                    "context_token": context_token,
-                    "ilink_user_id": user_id,
-                    "file_size": len(blob),
-                    "file_type": 1,
-                    "file_md5": md5,
+                    "filekey": filekey,
+                    "media_type": resolved_type,
+                    "to_user_id": user_id,
+                    "rawsize": rawsize,
+                    "rawfilemd5": rawfilemd5,
+                    "filesize": filesize,
+                    "no_need_thumb": True,
+                    "aeskey": aeskey_hex,
                 },
             )
-            if int(data.get("ret") or 0) != 0 or int(data.get("errcode") or 0) != 0:
+            ret = int(data.get("ret") or 0)
+            if ret != 0:
                 LOG.warning(
                     "getuploadurl failed ret=%s errmsg=%s",
-                    data.get("ret"),
+                    ret,
                     str(data.get("errmsg", ""))[:120],
                 )
                 return False
-            upload_url = str(data.get("upload_url") or data.get("url") or "").strip()
-            download_url = str(
-                data.get("download_url") or data.get("url") or data.get("file_id") or ""
-            ).strip()
-            if not upload_url or not download_url:
-                LOG.warning("getuploadurl missing upload/download url")
-                return False
-            sess = await self.session()
-            async with sess.put(
-                upload_url,
-                data=blob,
-                headers=self.cdn_headers(),
-                timeout=aiohttp.ClientTimeout(total=120),
-            ) as resp:
-                if resp.status >= 400:
-                    LOG.warning("CDN upload HTTP %s", resp.status)
-                    return False
-            await self.request(
+            download_param = await self._upload_to_cdn(
+                ciphertext,
+                upload_full_url=str(data.get("upload_full_url") or ""),
+                upload_param=str(data.get("upload_param") or ""),
+                filekey=filekey,
+            )
+            media_ref = {
+                "encrypt_query_param": download_param,
+                "aes_key": base64.b64encode(aeskey_hex.encode("utf-8")).decode("utf-8"),
+                "encrypt_type": 1,
+            }
+            if self.cdn_base_url:
+                media_ref["full_url"] = (
+                    f"{self.cdn_base_url}/download?encrypted_query_param={quote(download_param)}"
+                )
+            item: dict[str, Any]
+            if resolved_type == 1:
+                item = {
+                    "type": 2,
+                    "image_item": {"media": media_ref, "mid_size": filesize},
+                }
+            elif resolved_type == 2:
+                item = {
+                    "type": 5,
+                    "video_item": {"media": media_ref, "video_size": filesize},
+                }
+            elif resolved_type == 4:
+                item = {"type": 3, "voice_item": {"media": media_ref}}
+            else:
+                item = {
+                    "type": 4,
+                    "file_item": {
+                        "media": media_ref,
+                        "file_name": path.name,
+                        "len": str(rawsize),
+                    },
+                }
+            send_data = await self.request(
                 "ilink/bot/sendmessage",
                 {
-                    "base_info": {"channel_version": "agy-standalone"},
                     "msg": {
                         "from_user_id": "",
                         "to_user_id": user_id,
@@ -440,26 +769,31 @@ class ILinkClient:
                         "message_type": 2,
                         "message_state": 2,
                         "context_token": context_token,
-                        "item_list": [
-                            {
-                                "type": 2,
-                                "image_item": {
-                                    "url": download_url,
-                                    "aes_key": base64.b64encode(key).decode("utf-8"),
-                                    "iv": base64.b64encode(iv).decode("utf-8"),
-                                    "file_size": len(raw),
-                                    "file_md5": md5,
-                                },
-                            }
-                        ],
+                        "item_list": [item],
                     },
                 },
             )
-            LOG.info("image sent to %s from %s", user_id, path.name)
+            if int(send_data.get("ret") or 0) != 0 or int(send_data.get("errcode") or 0) != 0:
+                LOG.warning(
+                    "sendmedia failed ret=%s errmsg=%s",
+                    send_data.get("ret"),
+                    str(send_data.get("errmsg", ""))[:120],
+                )
+                return False
+            LOG.info(
+                "media sent to %s from %s (type=%d, %d bytes)",
+                user_id,
+                path.name,
+                resolved_type,
+                rawsize,
+            )
             return True
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("send_image failed (%s); fallback to text", exc)
+            LOG.warning("send_media failed (%s); fallback to text", exc)
             return False
+
+    async def send_image(self, user_id: str, image_path: str | Path, context_token: str) -> bool:
+        return await self.send_media(user_id, image_path, context_token, media_type=1)
 
     async def get_typing_ticket(self, user_id: str, context_token: str) -> str:
         cached = self._typing_tickets.get(user_id)
@@ -467,11 +801,7 @@ class ILinkClient:
             return cached[0]
         data = await self.request(
             "ilink/bot/getconfig",
-            {
-                "ilink_user_id": user_id,
-                "context_token": context_token,
-                "base_info": {"channel_version": "agy-standalone"},
-            },
+            {"ilink_user_id": user_id, "context_token": context_token},
         )
         if int(data.get("ret") or 0) != 0 or int(data.get("errcode") or 0) != 0:
             raise RuntimeError("getconfig rejected")
@@ -492,9 +822,9 @@ class ILinkClient:
                 "ilink_user_id": user_id,
                 "typing_ticket": ticket,
                 "status": 2 if cancel else 1,
-                "base_info": {"channel_version": "agy-standalone"},
             },
         )
+
 
 
 class TypingSession:
@@ -553,18 +883,26 @@ def split_text(text: str, limit: int = 1500) -> list[str]:
     return chunks
 
 
-def agy_env(cfg: dict[str, Any]) -> dict[str, str]:
+def agy_env(cfg: dict[str, Any], agy_bin: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
-    proxy = str(cfg.get("proxy", "http://127.0.0.1:10828"))
-    no_proxy = str(cfg.get("no_proxy", ""))
-    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-        env[key] = proxy
-    for key in ("http_proxy", "https_proxy", "all_proxy"):
-        env[key] = proxy
-    env["NO_PROXY"] = no_proxy
-    env["no_proxy"] = no_proxy
-    env["HOME"] = "/root"
-    env["PATH"] = "/root/.local/bin:" + env.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    proxy = resolve_proxy(cfg)
+    if proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            env[key] = proxy
+        for key in ("http_proxy", "https_proxy", "all_proxy"):
+            env[key] = proxy
+    no_proxy = str(cfg.get("no_proxy", "") or "")
+    if no_proxy:
+        env["NO_PROXY"] = no_proxy
+        env["no_proxy"] = no_proxy
+    # Preserve the caller's HOME (service environments often set it), else
+    # fall back to the current user's home directory. Never hardcode a user.
+    env["HOME"] = env.get("HOME") or str(Path.home())
+    bin_path = agy_bin or cfg.get("agy_bin") or ""
+    if bin_path:
+        bindir = str(Path(str(bin_path)).parent)
+        current = env.get("PATH", os.defpath)
+        env["PATH"] = bindir + os.pathsep + current
     return env
 
 
@@ -599,8 +937,8 @@ class Bridge:
             self.state.save()
         self.client = ILinkClient(cfg)
         self.whitelist = {str(x) for x in cfg.get("whitelist", [])}
-        self.agy_bin = str(cfg.get("agy_bin", "/root/.local/bin/agy"))
-        self.agy_cwd = str(cfg.get("agy_cwd", "/root"))
+        self.agy_bin = resolve_agy_bin(cfg)
+        self.agy_cwd = resolve_agy_cwd(cfg)
         # Widened single-turn budget: long OpenCode jobs are expected now.
         self.agy_timeout = max(300.0, float(cfg.get("agy_timeout_seconds", 3600) or 3600))
         self.callback_wake_timeout = max(
@@ -699,7 +1037,7 @@ class Bridge:
         proc = await asyncio.create_subprocess_exec(
             *args,
             cwd=self.agy_cwd,
-            env=agy_env(self.cfg),
+            env=agy_env(self.cfg, self.agy_bin),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -740,13 +1078,25 @@ class Bridge:
             await asyncio.sleep(0.2)
 
     async def send_or_queue_image(self, user_id: str, image_path: str, caption: str) -> bool:
+        return await self.send_or_queue_media(user_id, image_path, caption, media_type=1)
+
+    async def send_or_queue_media(
+        self,
+        user_id: str,
+        media_path: str,
+        caption: str,
+        *,
+        media_type: int | None = None,
+    ) -> bool:
         token = self.state.context_tokens.get(user_id, "")
-        if await self.client.send_image(user_id, image_path, token):
+        if await self.client.send_media(
+            user_id, media_path, token, media_type=media_type
+        ):
             self.state.record_outbound(user_id)
             if caption.strip():
                 await self.reply(user_id, caption)
             return True
-        await self.reply(user_id, caption.strip() or f"[图片发送失败: {image_path}]")
+        await self.reply(user_id, caption.strip() or f"[媒体发送失败: {media_path}]")
         return False
 
     async def flush_pending(self, user_id: str) -> None:
@@ -851,7 +1201,7 @@ class Bridge:
             self.agy_bin,
             "models",
             cwd=self.agy_cwd,
-            env=agy_env(self.cfg),
+            env=agy_env(self.cfg, self.agy_bin),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -892,7 +1242,7 @@ class Bridge:
             self.agy_bin,
             *cli_args,
             cwd=self.agy_cwd,
-            env=agy_env(self.cfg),
+            env=agy_env(self.cfg, self.agy_bin),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -1080,17 +1430,36 @@ class Bridge:
             itype = int(item.get("type") or 0)
             if itype == 1:
                 texts.append(str(item.get("text_item", {}).get("text", "")))
-            elif item.get("voice_item", {}).get("text"):
-                texts.append(str(item["voice_item"]["text"]))
-            elif itype == 2 and isinstance(item.get("image_item"), dict):
+                continue
+            voice = item.get("voice_item")
+            if itype == 3 and isinstance(voice, dict) and voice.get("text"):
+                texts.append(str(voice["text"]))
+            if itype == 2 and isinstance(item.get("image_item"), dict):
                 media = dict(item["image_item"])
-                dest = await self.client.download_media(media, dest_name=f"image_{user_id[:8]}.jpg")
+                dest = await self.client.download_media(
+                    media, dest_name=f"image_{user_id[:8]}.jpg"
+                )
                 if dest:
                     media_paths.append(str(dest))
-            elif isinstance(item.get("file_item"), dict):
+            elif itype == 3 and isinstance(voice, dict):
+                dest = await self.client.download_media(
+                    media=voice, dest_name=f"voice_{user_id[:8]}.silk"
+                )
+                if dest:
+                    media_paths.append(str(dest))
+            elif itype == 4 and isinstance(item.get("file_item"), dict):
                 media = dict(item["file_item"])
-                name = str(media.get("file_name") or media.get("name") or f"file_{user_id[:8]}.bin")
+                name = str(
+                    media.get("file_name") or media.get("name") or f"file_{user_id[:8]}.bin"
+                )
                 dest = await self.client.download_media(media, dest_name=name)
+                if dest:
+                    media_paths.append(str(dest))
+            elif itype == 5 and isinstance(item.get("video_item"), dict):
+                media = dict(item["video_item"])
+                dest = await self.client.download_media(
+                    media, dest_name=f"video_{user_id[:8]}.mp4"
+                )
                 if dest:
                     media_paths.append(str(dest))
         text = "\n".join(t for t in texts if t.strip()).strip()
@@ -1365,6 +1734,12 @@ class Bridge:
                 continue
 
             backoff = 2.0
+            if "longpolling_timeout_ms" in data:
+                if self.client.set_long_poll_timeout_ms(data.get("longpolling_timeout_ms")):
+                    LOG.debug(
+                        "server longpolling_timeout_ms=%.1fs",
+                        self.client.long_poll_timeout,
+                    )
             new_buf = str(data.get("get_updates_buf") or "").strip()
             if new_buf:
                 self.state.sync_buf = new_buf
@@ -1374,6 +1749,10 @@ class Bridge:
                     if self._stop.is_set():
                         break
                     if isinstance(msg, dict):
+                        event = str(msg.get("message_type") or "").lower()
+                        if event in ("notifystart", "notifystop"):
+                            LOG.info("lifecycle event from server: %s", event)
+                            continue
                         try:
                             await self.enqueue_message(msg)
                         except Exception as exc:  # noqa: BLE001
@@ -1398,6 +1777,12 @@ class Bridge:
         except Exception as exc:  # noqa: BLE001
             LOG.error("callback server failed to start (WeChat still works): %s", exc)
         try:
+            status = await self.client.notify_start()
+            if int(status.get("ret") or 0) != 0:
+                LOG.warning("notifyStart rejected ret=%s", status.get("ret"))
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("notifyStart unsupported/failed (non-fatal): %s", exc)
+        try:
             await self.poll_loop()
         finally:
             self._stop.set()
@@ -1405,18 +1790,320 @@ class Bridge:
                 task.cancel()
             if self._workers:
                 await asyncio.gather(*self._workers.values(), return_exceptions=True)
+            try:
+                status = await self.client.notify_stop()
+                if int(status.get("ret") or 0) != 0:
+                    LOG.warning("notifyStop rejected ret=%s", status.get("ret"))
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("notifyStop unsupported/failed (non-fatal): %s", exc)
             await self.stop_callback_server()
             await self.client.close()
             self.state.save()
             LOG.info("agy-wechat stopped")
 
 
-def main() -> int:
+# ---------------------------------------------------------------------------
+# QR login CLI (official POST get_bot_qrcode + GET get_qrcode_status)
+# ---------------------------------------------------------------------------
+
+def login_headers(
+    version: str, route_tag: str, *, post: bool
+) -> dict[str, str]:
+    headers = {
+        "iLink-App-Id": APP_ID,
+        "iLink-App-ClientVersion": encode_client_version_header(version),
+    }
+    if route_tag:
+        headers["SKRouteTag"] = route_tag
+    if post:
+        headers["Content-Type"] = "application/json"
+        headers["AuthorizationType"] = "ilink_bot_token"
+        headers["X-WECHAT-UIN"] = base64.b64encode(
+            str(random.getrandbits(32)).encode("utf-8")
+        ).decode("utf-8")
+    return headers
+
+
+def _unwrap_login_payload(data: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(data)
+    inner = data.get("data")
+    if isinstance(inner, dict):
+        merged.update(inner)
+    credentials = merged.get("credentials")
+    if isinstance(credentials, dict):
+        for key, value in credentials.items():
+            merged.setdefault(key, value)
+    return merged
+
+
+def render_qr_terminal(content: str, write: Any | None = None) -> None:
+    """Render a QR with pure-Python Unicode blocks; always print the URL."""
+    writer = write or (lambda chunk: (sys.stdout.write(chunk), sys.stdout.flush()))
+    rendered = False
+    try:
+        import qrcode  # type: ignore
+
+        qr = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+        qr.add_data(content)
+        qr.make(fit=True)
+        matrix = qr.get_matrix()
+        lines: list[str] = []
+        for row_idx in range(0, len(matrix), 2):
+            top = matrix[row_idx]
+            bottom = matrix[row_idx + 1] if row_idx + 1 < len(matrix) else [False] * len(top)
+            line = []
+            for left, right in zip(top, bottom):
+                if left and right:
+                    line.append("██")
+                elif left:
+                    line.append("▀▀")
+                elif right:
+                    line.append("▄▄")
+                else:
+                    line.append("  ")
+            lines.append("".join(line))
+        writer("\n" + "\n".join(lines) + "\n")
+        rendered = True
+    except Exception:  # noqa: BLE001
+        rendered = False
+    if not rendered:
+        writer("(qrcode package unavailable; use the URL below)\n")
+    writer(f"QR URL: {content}\n")
+
+
+def persist_login_config(
+    config_path: Path,
+    *,
+    bot_token: str,
+    ilink_bot_id: str,
+    baseurl: str,
+    ilink_user_id: str,
+) -> None:
+    """Update config.json in place, preserving every unrelated live setting."""
+    cfg = load_json(config_path, {})
+    token = str(bot_token or "").strip()
+    bot_id = str(ilink_bot_id or "").strip()
+    user_id = str(ilink_user_id or "").strip()
+    base = normalize_base_url(baseurl or cfg.get("base_url"))
+    cfg["token"] = token
+    cfg["bot_token"] = token
+    cfg["base_url"] = base
+    cfg["account_id"] = bot_id or cfg.get("account_id", "")
+    cfg["ilink_bot_id"] = bot_id
+    cfg["ilink_user_id"] = user_id
+    if not cfg.get("cdn_base_url"):
+        cfg["cdn_base_url"] = DEFAULT_CDN_BASE_URL
+    save_json_atomic(config_path, cfg)
+
+
+async def run_qr_login(
+    *,
+    config_path: Path | None = None,
+    base_url: str = FIXED_LOGIN_BASE_URL,
+    bot_type: str = DEFAULT_ILINK_BOT_TYPE,
+    timeout_s: float = 600.0,
+    cfg: dict[str, Any] | None = None,
+    prompt: Any | None = None,
+    output: Any | None = None,
+    render: bool = True,
+    sleep_func: Any | None = None,
+    session_factory: Any | None = None,
+) -> int:
+    """Interactive QR login. Returns 0 on success/already-bound, non-zero on failure."""
+    config_path = Path(config_path or CONFIG_PATH)
+    cfg = cfg if cfg is not None else load_json(config_path, {})
+    write = output or (lambda chunk: (sys.stdout.write(chunk), sys.stdout.flush()))
+    ask = prompt or input
+    sleep = sleep_func or asyncio.sleep
+    version = normalize_channel_version(
+        str(cfg.get("channel_version") or DEFAULT_CHANNEL_VERSION)
+    )
+    tag = resolve_route_tag(cfg)
+    login_base = normalize_base_url(base_url)
+    local_tokens: list[str] = []
+    for candidate in (cfg.get("token"), cfg.get("bot_token")):
+        value = str(candidate or "").strip()
+        if value and value not in local_tokens:
+            local_tokens.append(value)
+    local_tokens = local_tokens[:10]
+
+    session_factory = session_factory or (lambda: aiohttp.ClientSession())
+    session = session_factory()
+    owns_session = True
+    try:
+        async def fetch_qr() -> dict[str, Any]:
+            url = append_route_tag(
+                f"{login_base}/ilink/bot/get_bot_qrcode?bot_type={quote(str(bot_type))}",
+                tag,
+            )
+            async with session.post(
+                url,
+                json={"local_token_list": local_tokens},
+                headers=login_headers(version, tag, post=True),
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                text = await resp.text()
+                if resp.status >= 400:
+                    raise RuntimeError(f"get_bot_qrcode HTTP {resp.status}: {text[:200]}")
+                return _unwrap_login_payload(json.loads(text or "{}"))
+
+        async def poll_status(poll_base: str, qrcode: str, verify_code: str | None) -> dict[str, Any]:
+            endpoint = f"ilink/bot/get_qrcode_status?qrcode={quote(qrcode)}"
+            if verify_code:
+                endpoint += f"&verify_code={quote(verify_code)}"
+            url = append_route_tag(f"{poll_base}/{endpoint}", tag)
+            try:
+                async with session.get(
+                    url,
+                    headers=login_headers(version, tag, post=False),
+                    timeout=aiohttp.ClientTimeout(
+                        total=QR_LONG_POLL_TIMEOUT_MS / 1000 + 5
+                    ),
+                ) as resp:
+                    text = await resp.text()
+                    if resp.status >= 400:
+                        return {"status": "wait"}
+                    return _unwrap_login_payload(json.loads(text or "{}"))
+            except Exception:  # noqa: BLE001
+                return {"status": "wait"}
+
+        qr = await fetch_qr()
+        qrcode = str(qr.get("qrcode") or "").strip()
+        qr_content = str(qr.get("qrcode_img_content") or "").strip()
+        if not qrcode and qr_content:
+            parsed = urlparse(qr_content)
+            qrcode = dict(parse_qsl(parsed.query)).get("qrcode", "").strip()
+        if not qrcode or not qr_content:
+            write("Login failed: server returned no qrcode/qrcode_img_content.\n")
+            return 2
+        write("Scan the QR code below with WeChat:\n")
+        if render:
+            render_qr_terminal(qr_content, write)
+        else:
+            write(f"QR URL: {qr_content}\n")
+
+        polling_base = login_base
+        pending_code: str | None = None
+        refresh_count = 1
+        deadline = time.monotonic() + max(30.0, float(timeout_s))
+        while time.monotonic() < deadline:
+            status_data = await poll_status(polling_base, qrcode, pending_code)
+            status = str(status_data.get("status") or "").strip()
+
+            if "need_verifycode" in status:
+                code = str(
+                    ask("Enter the digits shown on your phone to continue: ")
+                ).strip()
+                pending_code = code or None
+                continue
+            if status == "wait":
+                await sleep(1)
+                continue
+            if status == "scaned":
+                pending_code = None
+                write("QR scanned; waiting for confirmation...\n")
+                await sleep(1)
+                continue
+            if status == "scaned_but_redirect":
+                redirect_host = str(status_data.get("redirect_host") or "").strip()
+                if redirect_host:
+                    target = (
+                        redirect_host
+                        if "://" in redirect_host
+                        else f"https://{redirect_host}"
+                    )
+                    polling_base = normalize_base_url(target)
+                    write(f"Redirecting QR polling to {polling_base}...\n")
+                await sleep(1)
+                continue
+            if status in ("expired", "verify_code_blocked"):
+                pending_code = None
+                refresh_count += 1
+                if refresh_count > QR_MAX_REFRESH_COUNT:
+                    write("Login stopped: QR expired too many times.\n")
+                    return 2
+                write(f"QR expired; refreshing ({refresh_count}/{QR_MAX_REFRESH_COUNT})...\n")
+                qr = await fetch_qr()
+                qrcode = str(qr.get("qrcode") or "").strip()
+                qr_content = str(qr.get("qrcode_img_content") or "").strip()
+                if not qrcode or not qr_content:
+                    write("Login failed: could not refresh QR code.\n")
+                    return 2
+                if render:
+                    render_qr_terminal(qr_content, write)
+                else:
+                    write(f"QR URL: {qr_content}\n")
+                continue
+            if status == "binded_redirect":
+                write("This bot is already bound; existing credentials are still valid.\n")
+                return 0
+            if status == "confirmed":
+                bot_token = str(status_data.get("bot_token") or "").strip()
+                ilink_bot_id = str(status_data.get("ilink_bot_id") or "").strip()
+                ilink_user_id = str(status_data.get("ilink_user_id") or "").strip()
+                baseurl = str(status_data.get("baseurl") or login_base).strip()
+                if not bot_token or not ilink_bot_id:
+                    write("Login failed: confirmed response missing credentials.\n")
+                    return 2
+                persist_login_config(
+                    config_path,
+                    bot_token=bot_token,
+                    ilink_bot_id=ilink_bot_id,
+                    baseurl=baseurl,
+                    ilink_user_id=ilink_user_id,
+                )
+                write(
+                    "Login successful. Credentials saved to "
+                    f"{config_path} (account {ilink_bot_id}).\n"
+                )
+                return 0
+            await sleep(1)
+        write("Login timed out. Please run the login command again.\n")
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        LOG.error("login failed: %s", exc)
+        write(f"Login failed: {exc}\n")
+        return 2
+    finally:
+        if owns_session:
+            await session.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Standalone iLink <-> agy WeChat bridge"
+    )
+    sub = parser.add_subparsers(dest="command")
+    login = sub.add_parser("login", help="QR login and persist bot credentials")
+    login.add_argument(
+        "--config", default=str(CONFIG_PATH), help="config.json path to update"
+    )
+    login.add_argument(
+        "--base-url", default=FIXED_LOGIN_BASE_URL, help="fixed iLink login base URL"
+    )
+    login.add_argument("--bot-type", default=DEFAULT_ILINK_BOT_TYPE)
+    login.add_argument("--timeout", type=float, default=600.0)
+    login.add_argument("--no-render", action="store_true", help="print URL only")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
         stream=sys.stdout,
     )
+    args = build_parser().parse_args(argv)
+    if args.command == "login":
+        return asyncio.run(
+            run_qr_login(
+                config_path=Path(args.config),
+                base_url=args.base_url,
+                bot_type=args.bot_type,
+                timeout_s=args.timeout,
+                render=not args.no_render,
+            )
+        )
     cfg = load_json(CONFIG_PATH, {})
     missing = [k for k in ("token", "base_url") if not cfg.get(k)]
     if missing:

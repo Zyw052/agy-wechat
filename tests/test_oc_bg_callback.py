@@ -1,4 +1,4 @@
-"""Integration test for /root/.local/bin/oc-bg completion callback.
+"""Integration test for the locally installed oc-bg completion callback.
 
 Uses a fake opencode binary and a loopback HTTP sink; no real OpenCode job and
 no network beyond 127.0.0.1.
@@ -9,13 +9,18 @@ from __future__ import annotations
 import asyncio
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 from aiohttp import web
 
-OC_BG = pathlib.Path("/root/.local/bin/oc-bg")
+OC_BG = pathlib.Path(
+    os.environ.get("OC_BG_CLI")
+    or shutil.which("oc-bg")
+    or (pathlib.Path.home() / ".local" / "bin" / "oc-bg")
+)
 
 
 @unittest.skipUnless(OC_BG.is_file(), "oc-bg not installed")

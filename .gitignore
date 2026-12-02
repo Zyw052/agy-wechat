@@ -1,6 +1,7 @@
 # Secrets / credentials — never commit
 .env
 .env.*
+!.env.example
 *.env
 secrets/
 secrets.json
