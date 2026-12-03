@@ -11,5 +11,11 @@
   "agy_bin": "",
   "agy_cwd": "",
   "proxy": "",
-  "no_proxy": "127.0.0.1,localhost,::1"
+  "no_proxy": "127.0.0.1,localhost,::1",
+  "auto_compact_enabled": true,
+  "auto_compact_turns": 25,
+  "auto_compact_kb": 250,
+  "auto_compact_idle_sec": 60,
+  "auto_compact_cooldown_sec": 1800,
+  "auto_compact_max_failures": 2
 }

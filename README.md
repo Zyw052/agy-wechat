@@ -107,6 +107,33 @@ sudo systemctl status agy-wechat.service
 
 ---
 
+## 静默自动压缩（空闲时自动收拾上下文）
+
+聊天聊久了，`agy` 的会话上下文会越来越长。手动敲 `/compact` 能压缩，但容易忘。
+bridge 现在会在**你不在聊天的时候**，悄悄帮你执行一次 `/compact`：
+
+- **完全静默**：不会往微信里发任何"我要压缩了""压缩完成"之类的消息，只在服务日志里记一行。
+- **只在空闲时动手**：默认要求已经闲置 `60` 秒、当前聊天队列为空、且 `agy` 没有正在跑任务，才会触发，绝不和你的消息抢资源。
+- **看"涨了多少"而不是"总共多大"**：判断依据是**自上次压缩以来新增的字节数**（delta），不是文件总大小；压缩成功后会把基线更新到当前大小，所以只增不减的日志不会导致无限压缩循环。
+- **两道触发条件（满足其一即可）**：距上次压缩累计了 `25` 轮对话，或 transcript 新增超过 `250 KB`。
+- **防抖 + 熔断**：每次压缩后进入 `1800` 秒冷却；连续失败达到 `2` 次就自动暂停，等你手动 `/compact` 或 `/new` 后再恢复。
+
+这几个数字都能改，写在 `config.json` 或环境变量里都行（不写就用默认值）：
+
+| config.json | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `auto_compact_enabled` | `AGY_AUTO_COMPACT_ENABLED` | `true` | 总开关 |
+| `auto_compact_turns` | `AGY_AUTO_COMPACT_TURNS` | `25` | 累计多少轮后触发 |
+| `auto_compact_kb` | `AGY_AUTO_COMPACT_KB` | `250` | transcript 新增多少 KB 后触发 |
+| `auto_compact_idle_sec` | `AGY_AUTO_COMPACT_IDLE_SEC` | `60` | 至少空闲多少秒 |
+| `auto_compact_cooldown_sec` | `AGY_AUTO_COMPACT_COOLDOWN_SEC` | `1800` | 两次压缩之间的冷却秒数 |
+| `auto_compact_max_failures` | `AGY_AUTO_COMPACT_MAX_FAILURES` | `2` | 连续失败几次后暂停 |
+
+运行状态可以直接看 `/healthz` 返回里的 `auto_compact` 字段（是否启用、当前轮数、delta 字节、是否暂停等）。
+手动发 `/compact` 或 `/new` 会清零计数、重置基线并解除暂停，你始终有最终控制权。
+
+---
+
 ## 常见问题 FAQ
 
 **Q1：怎么加白名单？**

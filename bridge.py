@@ -59,6 +59,26 @@ OUTBOUND_WINDOW_SECONDS = 24 * 3600
 # Official openclaw-weixin behavior: a -14 stale-token response pauses polls 1h.
 SESSION_EXPIRED_BACKOFF = 3600.0
 
+# Silent idle auto-compact defaults. All knobs can be overridden via config.json
+# or the matching AGY_AUTO_COMPACT_* environment variables.
+DEFAULT_AUTO_COMPACT = {
+    "enabled": True,
+    "turns": 25,
+    "kb": 250,
+    "idle_sec": 60,
+    "cooldown_sec": 1800,
+    "max_failures": 2,
+}
+AUTO_COMPACT_CHECK_INTERVAL = 15.0
+AUTO_COMPACT_PENDING_KEY = "__pending__"
+AUTO_COMPACT_PROMPT = "/compact"
+# agy stores per-conversation transcripts here; the bridge only ever reads this
+# file to measure growth and never mutates agy state.
+DEFAULT_TRANSCRIPT_ROOT = (
+    Path.home() / ".gemini" / "antigravity-cli" / "brain"
+)
+TRANSCRIPT_RELATIVE = Path(".system_generated") / "logs" / "transcript.jsonl"
+
 CALLBACK_HOST = "127.0.0.1"
 DEFAULT_CALLBACK_PORT = 18799
 CALLBACK_TOKEN_PATH = BASE_DIR / ".callback_token"
@@ -127,6 +147,73 @@ def save_json_atomic(path: Path, data: dict[str, Any]) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on", "enable", "enabled"):
+        return True
+    if text in ("0", "false", "no", "off", "disable", "disabled"):
+        return False
+    return default
+
+
+def _coerce_number(value: Any, default: float, *, minimum: float = 0.0) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if num >= minimum else default
+
+
+def resolve_auto_compact_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve auto-compact knobs from config.json overlaid by env vars."""
+    d = DEFAULT_AUTO_COMPACT
+
+    def pick(key: str, env: str) -> Any:
+        raw = os.environ.get(env)
+        if raw is None or not str(raw).strip():
+            raw = cfg.get(key)
+        return raw
+
+    return {
+        "enabled": _coerce_bool(
+            pick("auto_compact_enabled", "AGY_AUTO_COMPACT_ENABLED"), d["enabled"]
+        ),
+        "turns": int(
+            _coerce_number(
+                pick("auto_compact_turns", "AGY_AUTO_COMPACT_TURNS"),
+                d["turns"],
+                minimum=1,
+            )
+        ),
+        "kb": int(
+            _coerce_number(
+                pick("auto_compact_kb", "AGY_AUTO_COMPACT_KB"), d["kb"], minimum=1
+            )
+        ),
+        "idle_sec": _coerce_number(
+            pick("auto_compact_idle_sec", "AGY_AUTO_COMPACT_IDLE_SEC"),
+            d["idle_sec"],
+            minimum=0,
+        ),
+        "cooldown_sec": _coerce_number(
+            pick("auto_compact_cooldown_sec", "AGY_AUTO_COMPACT_COOLDOWN_SEC"),
+            d["cooldown_sec"],
+            minimum=0,
+        ),
+        "max_failures": int(
+            _coerce_number(
+                pick("auto_compact_max_failures", "AGY_AUTO_COMPACT_MAX_FAILURES"),
+                d["max_failures"],
+                minimum=1,
+            )
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -339,7 +426,41 @@ class State:
             if isinstance(recent, list)
             else []
         )
+        self.auto_compact: dict[str, dict[str, Any]] = {}
+        raw_ac = raw.get("auto_compact")
+        if isinstance(raw_ac, dict):
+            for key, value in raw_ac.items():
+                if not isinstance(value, dict):
+                    continue
+                self.auto_compact[str(key)] = self._sanitize_compact_record(value)
         self.started_at = time.time()
+
+    @staticmethod
+    def _sanitize_compact_record(value: dict[str, Any]) -> dict[str, Any]:
+        def _int(name: str) -> int:
+            try:
+                return max(0, int(value.get(name) or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        def _float(name: str) -> float:
+            try:
+                return max(0.0, float(value.get(name) or 0))
+            except (TypeError, ValueError):
+                return 0.0
+
+        return {
+            "turns_since_compact": _int("turns_since_compact"),
+            "last_compact_transcript_bytes": _int(
+                "last_compact_transcript_bytes"
+            ),
+            "last_compact_ts": _float("last_compact_ts"),
+            "last_activity_ts": _float("last_activity_ts"),
+            "consecutive_compact_failures": _int(
+                "consecutive_compact_failures"
+            ),
+            "auto_compact_paused": bool(value.get("auto_compact_paused")),
+        }
 
     def save(self) -> None:
         save_json_atomic(
@@ -356,6 +477,7 @@ class State:
                 "last_active_chat": self.last_active_chat,
                 "last_active_ts": self.last_active_ts,
                 "recent_conversations": self.recent_conversations,
+                "auto_compact": self.auto_compact,
                 "updated_at": int(time.time()),
             },
         )
@@ -965,6 +1087,14 @@ class Bridge:
         self._agy_lock = asyncio.Lock()
         self._lock = asyncio.Lock()
         self._stop = asyncio.Event()
+        # Silent idle auto-compact: resolved config + optional transcript path.
+        self.acfg = resolve_auto_compact_config(cfg)
+        self._transcript_override = str(
+            os.environ.get("AGY_AUTO_COMPACT_TRANSCRIPT")
+            or cfg.get("auto_compact_transcript")
+            or ""
+        ).strip()
+        self._auto_compact_task: asyncio.Task[None] | None = None
 
     # -- per-chat serial queue ---------------------------------------------
 
@@ -1136,6 +1266,237 @@ class Bridge:
             "用户追踪:\n" + ("\n".join(token_lines) or "  （无）")
         )
 
+    # -- silent idle auto-compact ------------------------------------------
+
+    def _conv_key(self) -> str:
+        return (self.state.conversation_id or "").strip() or AUTO_COMPACT_PENDING_KEY
+
+    def _transcript_path(self, conv_id: str | None) -> Path | None:
+        if self._transcript_override:
+            return Path(self._transcript_override)
+        if not conv_id:
+            return None
+        root = os.environ.get("AGY_TRANSCRIPT_DIR") or self.cfg.get(
+            "transcript_dir"
+        )
+        base = Path(str(root)) if root else DEFAULT_TRANSCRIPT_ROOT
+        return base / conv_id / TRANSCRIPT_RELATIVE
+
+    def _transcript_size(self, conv_id: str | None) -> int:
+        path = self._transcript_path(conv_id)
+        if path is None:
+            return 0
+        try:
+            return max(0, int(path.stat().st_size))
+        except OSError:
+            return 0
+
+    def _key_conv_id(self, key: str) -> str | None:
+        return None if key == AUTO_COMPACT_PENDING_KEY else key
+
+    def _new_compact_record(self, key: str) -> dict[str, Any]:
+        return {
+            "turns_since_compact": 0,
+            "last_compact_transcript_bytes": self._transcript_size(
+                self._key_conv_id(key)
+            ),
+            "last_compact_ts": 0.0,
+            "last_activity_ts": 0.0,
+            "consecutive_compact_failures": 0,
+            "auto_compact_paused": False,
+        }
+
+    def _get_ac_state(self, key: str | None = None) -> dict[str, Any]:
+        key = key or self._conv_key()
+        st = self.state.auto_compact.get(key)
+        if st is None:
+            st = self._new_compact_record(key)
+            self.state.auto_compact[key] = st
+            self.state.save()
+        return st
+
+    def _reset_auto_compact(
+        self,
+        key: str | None = None,
+        *,
+        mark_compact: bool = False,
+        reset_activity: bool = False,
+    ) -> dict[str, Any]:
+        key = key or self._conv_key()
+        size = self._transcript_size(self._key_conv_id(key))
+        now = time.time()
+        st = self.state.auto_compact.get(key) or self._new_compact_record(key)
+        st.update(
+            {
+                "turns_since_compact": 0,
+                "last_compact_transcript_bytes": size,
+                "consecutive_compact_failures": 0,
+                "auto_compact_paused": False,
+            }
+        )
+        if reset_activity:
+            st["last_activity_ts"] = 0.0
+        if mark_compact:
+            st["last_compact_ts"] = now
+        self.state.auto_compact[key] = st
+        self.state.save()
+        return st
+
+    def _touch_activity(self) -> None:
+        st = self._get_ac_state()
+        st["last_activity_ts"] = time.time()
+        self.state.save()
+
+    def _record_turn(self) -> None:
+        st = self._get_ac_state()
+        st["turns_since_compact"] = int(st.get("turns_since_compact") or 0) + 1
+        st["last_activity_ts"] = time.time()
+        self.state.save()
+
+    def _ac_summary(self) -> dict[str, Any]:
+        key = self._conv_key()
+        st = self.state.auto_compact.get(key)
+        if st is None:
+            st = self._new_compact_record(key)
+        size = self._transcript_size(self._key_conv_id(key))
+        baseline = int(st.get("last_compact_transcript_bytes") or 0)
+        if size < baseline:
+            delta = 0
+        else:
+            delta = size - baseline
+        return {
+            "enabled": bool(self.acfg["enabled"]),
+            "conversation": self._key_conv_id(key) or "pending",
+            "paused": bool(st.get("auto_compact_paused")),
+            "turns_since_compact": int(st.get("turns_since_compact") or 0),
+            "turns_threshold": int(self.acfg["turns"]),
+            "delta_bytes": delta,
+            "delta_threshold_bytes": int(self.acfg["kb"]) * 1024,
+            "consecutive_failures": int(
+                st.get("consecutive_compact_failures") or 0
+            ),
+            "last_compact_ts": float(st.get("last_compact_ts") or 0),
+            "last_activity_ts": float(st.get("last_activity_ts") or 0),
+        }
+
+    async def _auto_compact_tick(self, now: float | None = None) -> dict[str, Any]:
+        """Run one auto-compact evaluation. Returns a small result dict.
+
+        Triggering uses transcript *growth since the last compact* (delta),
+        never the raw file size, so append-only transcripts cannot loop.
+        """
+        now = time.time() if now is None else now
+        cfg = self.acfg
+        if not cfg["enabled"]:
+            return {"triggered": False, "reason": "disabled"}
+        key = self._conv_key()
+        conv_id = self._key_conv_id(key)
+        st = self._get_ac_state(key)
+        if st.get("auto_compact_paused"):
+            return {"triggered": False, "reason": "paused"}
+        last_compact_ts = float(st.get("last_compact_ts") or 0)
+        if last_compact_ts and now - last_compact_ts < cfg["cooldown_sec"]:
+            return {"triggered": False, "reason": "cooldown"}
+        last_activity_ts = float(st.get("last_activity_ts") or 0)
+        if last_activity_ts and now - last_activity_ts < cfg["idle_sec"]:
+            return {"triggered": False, "reason": "active"}
+        if self._agy_lock.locked():
+            return {"triggered": False, "reason": "agy_busy"}
+        if any(not q.empty() for q in self._queues.values()):
+            return {"triggered": False, "reason": "queue_busy"}
+        if not conv_id:
+            return {"triggered": False, "reason": "no_conversation"}
+
+        size = self._transcript_size(conv_id)
+        baseline = int(st.get("last_compact_transcript_bytes") or 0)
+        if size < baseline:
+            # Transcript rotated/replaced: re-baseline without triggering.
+            st["last_compact_transcript_bytes"] = size
+            self.state.save()
+            return {"triggered": False, "reason": "rotated"}
+        delta = max(0, size - baseline)
+        turns = int(st.get("turns_since_compact") or 0)
+        if turns < cfg["turns"] and delta < cfg["kb"] * 1024:
+            return {"triggered": False, "reason": "below_threshold"}
+
+        acquired = False
+        try:
+            await asyncio.wait_for(self._agy_lock.acquire(), timeout=2.0)
+            acquired = True
+        except asyncio.TimeoutError:
+            return {"triggered": False, "reason": "agy_busy"}
+        if any(not q.empty() for q in self._queues.values()):
+            if acquired:
+                self._agy_lock.release()
+            return {"triggered": False, "reason": "queue_busy"}
+
+        LOG.info(
+            "auto-compact trigger conv=%s turns=%d delta=%d bytes (threshold %d/%d)",
+            conv_id,
+            turns,
+            delta,
+            cfg["turns"],
+            cfg["kb"] * 1024,
+        )
+        try:
+            result = await self.run_agy(
+                AUTO_COMPACT_PROMPT,
+                conv_id,
+                timeout=min(self.agy_timeout, 900.0),
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("auto-compact run failed: %s", exc)
+            result = {"status": "ERROR", "response": ""}
+        finally:
+            if acquired and self._agy_lock.locked():
+                self._agy_lock.release()
+
+        status = str(result.get("status") or "").upper()
+        ok = bool(result) and status not in ("ERROR", "TIMEOUT")
+        if ok:
+            st["turns_since_compact"] = 0
+            st["consecutive_compact_failures"] = 0
+            st["last_compact_ts"] = now
+            st["last_compact_transcript_bytes"] = self._transcript_size(conv_id)
+            self.state.save()
+            LOG.info("auto-compact succeeded conv=%s", conv_id)
+            return {"triggered": True, "ok": True, "reason": "compacted"}
+
+        failures = int(st.get("consecutive_compact_failures") or 0) + 1
+        st["consecutive_compact_failures"] = failures
+        if failures >= cfg["max_failures"]:
+            st["auto_compact_paused"] = True
+        self.state.save()
+        LOG.warning(
+            "auto-compact failed conv=%s failures=%d/%d paused=%s",
+            conv_id,
+            failures,
+            cfg["max_failures"],
+            bool(st.get("auto_compact_paused")),
+        )
+        return {
+            "triggered": True,
+            "ok": False,
+            "reason": "failed",
+            "failures": failures,
+            "paused": bool(st.get("auto_compact_paused")),
+        }
+
+    async def auto_compact_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                await self._auto_compact_tick()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("auto-compact checker error: %s", exc)
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(), timeout=AUTO_COMPACT_CHECK_INTERVAL
+                )
+            except asyncio.TimeoutError:
+                pass
+
     # -- slash command handlers ---------------------------------------------
 
     async def dispatch_command(self, user_id: str, cmd: str, arg: str) -> bool:
@@ -1150,6 +1511,9 @@ class Bridge:
             async with self._lock:
                 self.state.conversation_id = None
                 self.state.save()
+            self._reset_auto_compact(
+                AUTO_COMPACT_PENDING_KEY, reset_activity=True
+            )
             await self.reply(user_id, "已开启新会话，请发送下一条消息。")
             return True
         if cmd == "/model":
@@ -1167,6 +1531,11 @@ class Bridge:
         if cmd == "/switch":
             await self.cmd_switch(user_id, arg)
             return True
+        if cmd == "/compact":
+            # Manual compact: reset the silent auto-compact counters/baseline,
+            # then let the command pass through to agy untouched.
+            self._reset_auto_compact(mark_compact=True)
+            return False
         # /compact and unknown slash commands pass through to agy untouched.
         return False
 
@@ -1398,6 +1767,7 @@ class Bridge:
         async with self._lock:
             self.state.conversation_id = target["id"]
             self.state.save()
+        self._reset_auto_compact(target["id"])
         title = target["title"] or target["id"]
         await self.reply(user_id, f"已切换到会话: {title}\nID: {target['id']}")
 
@@ -1421,6 +1791,7 @@ class Bridge:
         self.state.last_active_chat = user_id
         self.state.last_active_ts = time.time()
         self.state.save()
+        self._touch_activity()
 
         texts: list[str] = []
         media_paths: list[str] = []
@@ -1473,10 +1844,12 @@ class Bridge:
         await self.flush_pending(user_id)
 
         stripped = text.strip()
+        manual_compact = False
         if stripped.startswith("/"):
             parts = re.split(r"\s+", stripped, maxsplit=1)
             cmd = parts[0].lower()
             arg = parts[1].strip() if len(parts) > 1 else ""
+            manual_compact = cmd == "/compact"
             if await self.dispatch_command(user_id, cmd, arg):
                 return
 
@@ -1494,6 +1867,11 @@ class Bridge:
             response = str(result.get("response") or "").strip()
             if not response:
                 response = f"agy 无文本回复（status={result.get('status')}）。"
+        if manual_compact:
+            # Manual /compact already ran (baseline = post-compact size).
+            self._reset_auto_compact(mark_compact=True)
+        else:
+            self._record_turn()
         if image_path and Path(image_path).is_file():
             await self.send_or_queue_image(user_id, image_path, response)
         else:
@@ -1543,6 +1921,7 @@ class Bridge:
                 "workers": len(self._workers),
                 "agy_busy": self._agy_lock.locked(),
                 "last_active_chat": bool(self.state.last_active_chat),
+                "auto_compact": self._ac_summary(),
             }
         )
 
@@ -1782,10 +2161,26 @@ class Bridge:
                 LOG.warning("notifyStart rejected ret=%s", status.get("ret"))
         except Exception as exc:  # noqa: BLE001
             LOG.warning("notifyStart unsupported/failed (non-fatal): %s", exc)
+        if self.acfg["enabled"]:
+            self._auto_compact_task = asyncio.create_task(self.auto_compact_loop())
+            LOG.info(
+                "auto-compact checker started (turns=%d kb=%d idle=%.0fs cooldown=%.0fs max_failures=%d)",
+                self.acfg["turns"],
+                self.acfg["kb"],
+                self.acfg["idle_sec"],
+                self.acfg["cooldown_sec"],
+                self.acfg["max_failures"],
+            )
         try:
             await self.poll_loop()
         finally:
             self._stop.set()
+            if self._auto_compact_task is not None:
+                self._auto_compact_task.cancel()
+                await asyncio.gather(
+                    self._auto_compact_task, return_exceptions=True
+                )
+                self._auto_compact_task = None
             for task in list(self._workers.values()):
                 task.cancel()
             if self._workers:
