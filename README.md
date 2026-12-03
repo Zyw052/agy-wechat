@@ -1,133 +1,164 @@
 # agy-wechat
 
-A self-hosted bridge between the Tencent **iLink / openclaw-weixin** bot
-protocol and a local `agy` agent CLI. It long-polls WeChat messages, runs
-`agy -p` per chat with strict per-chat FIFO queues, and replies through the
-official iLink API. A loopback HTTP endpoint lets `oc-bg` push background-job
-completion notifications back into the active WeChat conversation.
+**一句话：把 Antigravity CLI 装进微信聊天框——手机发消息就能指挥 AI 干活，长任务不会超时，跑完自己用微信叫你。**
 
-## Architecture
+---
+
+## 先说合规（重要，请先读）
+
+这个项目是**完全合规**的，两条底线都守住了：
+
+1. **不碰、不改、不劫持 Google Antigravity CLI。**
+   项目只是像你平时敲命令一样，去调用官方自带的 `agy` 命令行（`agy -p ...`），
+   不注入、不反编译、不打补丁、不伪造官方客户端。
+
+2. **不用任何微信外挂、破解、协议逆向工具。**
+   走的是腾讯官方开放、OpenClaw 也在用的 **微信 iLink 机器人（openclaw-weixin）官方接口**。
+   扫码登录用的是官方二维码接口，收发消息用的是官方 `sendmessage` / `getuploadurl` 接口。
+
+> 说白了：AI 这边用官方的，微信这边也用官方的，中间这个 `bridge.py` 只负责"传话"。
+> 使用前请自行确认符合腾讯/微信的服务条款与当地法律法规。
+
+---
+
+## 它是怎么跑起来的（一张图看懂）
+
+```mermaid
+flowchart LR
+    U["📱 你的微信"] <-->|"官方 iLink 接口<br/>收消息 / 发消息"| B["bridge.py<br/>（传话中枢）"]
+    B -->|"每个聊天单独排队<br/>串行执行不打架"| Q["🧵 串行队列<br/>（FIFO）"]
+    Q -->|"调用官方命令"| A["🤖 agy CLI<br/>agy -p ..."]
+    A --> J["⚙️ 后台长任务<br/>（慢慢跑也不怕）"]
+    J -->|"跑完回调<br/>127.0.0.1 本地唤醒"| B
+    B -->|"回调失败就直推兜底"| U
+```
+
+再直白点：
 
 ```
- WeChat user
-     │  (official iLink protocol)
-     ▼
- ilinkai.weixin.qq.com ── long-poll getupdates ──► bridge.py
-     ▲                                              │
-     │  sendmessage / getuploadurl / CDN            │ per-chat FIFO worker
-     └──────────────────────────────────────────────┤
-                                                    ▼
-                                             agy -p (subprocess)
-                                                    │
- oc-bg ── POST /internal/job-done (127.0.0.1) ──────┘
+微信用户  ⇄  官方 iLink 服务器  ⇄  bridge.py  ⇄  官方 agy 命令行  ⇄  后台任务
+                                      ↑
+                        后台任务跑完 → 本地 127.0.0.1 回调 → 微信提醒你
 ```
 
-- `bridge.py` — protocol client, queue workers, slash commands, loopback
-  callback server. Existing `config.json` / `state.json` layouts are unchanged.
-- `login.py` — shortcut for `python3 bridge.py login` (QR login).
-- `tests/` — queue/callback regression tests plus mock-server protocol tests.
+---
 
-## Requirements
+## 三个杀手锏（大白话版）
 
-- Python 3.10+ (3.12 recommended)
-- `aiohttp`, `cryptography`
-- Optional: `qrcode` for terminal QR rendering (falls back to a URL)
-- A local `agy` binary (`AGY_BIN`, config `agy_bin`, `PATH`, or
-  `~/.local/bin/agy`)
+- **独立扫码登录**：不用折腾一堆参数，终端里跑 `python3 bridge.py login`，出现二维码，微信扫一下就好了。登录状态自动存进 `config.json`。
+- **串行队列，永不打架**：同一个聊天里你连发十条，它也是一条一条按顺序处理，不会两个任务抢一个会话、把上下文搅乱。
+- **本地回调唤醒 + 直推兜底**：后台长任务跑完，会通过 `127.0.0.1` 的本地回调把 AI"叫醒"来总结结果；万一 AI 正忙或叫不醒，就直接把结果推到你微信，绝不让你干等。
+- **官方 AES-128-ECB 媒体支持**：图片、文件、语音、视频，收和发都支持，加密方式完全按官方 `getuploadurl` 规范来（AES-128-ECB + PKCS#7），不是野路子。
 
-## Quickstart
+---
+
+## 三步上手（命令可直接复制）
+
+### 第 1 步：下载并装依赖
 
 ```bash
+git clone https://github.com/Zyw052/agy-wechat.git
+cd agy-wechat
+
 python3 -m venv .venv
 . .venv/bin/activate
 pip install aiohttp cryptography qrcode
+
+# 复制配置模板（config.json 已被 .gitignore 忽略，不会误传）
 cp config.example.json config.json
-cp .env.example .env                 # edit values
-python3 bridge.py login              # scan the QR in WeChat
-python3 bridge.py                    # start the bridge
 ```
 
-`bridge.py login` calls the official
-`POST /ilink/bot/get_bot_qrcode?bot_type=3`, renders the QR in the terminal,
-then long-polls `GET /ilink/bot/get_qrcode_status`. It handles `wait`,
-`scaned`, `confirmed`, `expired`, `need_verifycode`, `scaned_but_redirect`,
-`verify_code_blocked`, and `binded_redirect`. On success it writes
-`token`/`bot_token`, `account_id`/`ilink_bot_id`, `base_url`, and
-`ilink_user_id` into `config.json` while preserving all other settings.
+> 需要本机已经装好官方的 `agy` 命令。找不到时，可以在 `config.json` 里写 `"agy_bin": "/你的/路径/agy"`，或设置环境变量 `AGY_BIN`。
 
-## Configuration
+### 第 2 步：终端扫码登录
 
-`config.json` is ignored by git. Start from `config.example.json`. Runtime
-`state.json` (sync cursor, context tokens, pending queue) is also ignored.
+```bash
+python3 bridge.py login
+```
 
-Precedence for runtime knobs: explicit config → environment → portable
-default. Important environment variables are documented in `.env.example`:
+终端会打印一个二维码，用微信扫一下确认即可。登录成功后，token、机器人 ID 等会自动写进 `config.json`（其它设置保持不变）。
 
-| Variable | Purpose |
+### 第 3 步：启动开聊（可选：白名单 + 开机自启）
+
+```bash
+python3 bridge.py
+```
+
+然后直接在微信里给这个机器人发消息就行。
+
+**建议先设白名单**（只允许指定的人使用），编辑 `config.json`：
+
+```json
+{
+  "whitelist": [
+    "你的微信用户ID@im.wechat"
+  ]
+}
+```
+
+**想让它开机自动跑？** 项目自带 systemd 模板：
+
+```bash
+sudo cp deploy/agy-wechat.service.example /etc/systemd/system/agy-wechat.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now agy-wechat.service
+sudo systemctl status agy-wechat.service
+```
+
+---
+
+## 常见问题 FAQ
+
+**Q1：怎么加白名单？**
+打开 `config.json`，在 `whitelist` 数组里填上允许使用的微信用户 ID（形如 `xxxx@im.wechat`），保存后重启服务即可。留空数组表示不限制。
+
+**Q2：提示 token 过期 / 返回 `-14` 怎么办？**
+`-14` 表示登录态失效（token 过期或被顶掉）。程序会按官方行为暂停轮询约 1 小时。最简单的修复：重新跑一次
+
+```bash
+python3 bridge.py login
+```
+
+扫码登录后 token 会自动刷新，再启动即可。
+
+**Q3：怎么确认服务活着？**
+
+```bash
+curl http://127.0.0.1:18799/healthz
+```
+
+返回正常就说明本地回调服务在线（端口默认 `18799`，可用 `AGY_CALLBACK_PORT` 改）。
+这个回调服务**只绑定 `127.0.0.1`**，外网访问不到，安全。
+
+---
+
+## 目录里都有啥
+
+| 文件 | 作用 |
 | --- | --- |
-| `AGY_WECHAT_CONFIG` / `AGY_WECHAT_STATE` | Config/state file paths |
-| `AGY_BIN` / `AGY_CWD` | agy executable and working directory |
-| `AGY_PROXY` | Optional egress proxy (empty = inherit environment) |
-| `AGY_SK_ROUTE_TAG` | Optional official `SKRouteTag` route tag |
-| `AGY_WECHAT_MEDIA_DIR` | Decrypted inbound media directory |
-| `AGY_CALLBACK_PORT` | Loopback callback port (default `18799`) |
+| `bridge.py` | 核心：协议客户端、串行队列、斜杠命令、本地回调服务 |
+| `login.py` | 快捷入口，等同于 `python3 bridge.py login` |
+| `config.example.json` | 配置模板（复制成 `config.json` 再改） |
+| `.env.example` | 环境变量模板（部署时参考） |
+| `deploy/agy-wechat.service.example` | systemd 开机自启模板 |
+| `tests/` | 队列、回调、协议、媒体等回归测试 |
 
-When `agy_bin` is unset the bridge uses `shutil.which("agy")`, then
-`~/.local/bin/agy`; `agy_cwd` defaults to the current user's home. No personal
-paths are compiled into the defaults.
-
-## Protocol alignment
-
-- Official headers: `iLink-App-Id`, `iLink-App-ClientVersion` encoded as
-  `0x00MMNNPP` decimal (e.g. `3.0.1` → `196609`), optional `SKRouteTag`
-  (+ `_cradle_hostname=g<tag>`), `AuthorizationType`, `X-WECHAT-UIN`, Bearer.
-- `base_info.channel_version` is a standard `M.m.p` semver; `bot_agent` is
-  declared for observability.
-- `getUpdates` honors a server-returned `longpolling_timeout_ms`.
-- `ret`/`errcode` `-14` pauses polling for **3600 s** (one hour), per the
-  official spec.
-- `msg/notifystart` and `msg/notifystop` are sent on lifecycle transitions and
-  treated as non-fatal if the server does not support them.
-- Media uses **AES-128-ECB + PKCS#7** with a hex `aeskey` and the official
-  `getuploadurl` contract (`filekey`, `media_type`, `rawsize`, `rawfilemd5`,
-  `filesize`, `no_need_thumb`, `aeskey` → `upload_full_url`/`upload_param` →
-  `x-encrypted-param`). Image/file/voice/video items are supported on both
-  inbound and outbound paths. Legacy base64/CBC inbound keys remain readable.
-
-## oc-bg callback integration
-
-The bridge exposes a loopback-only callback server:
-
-```
-GET  http://127.0.0.1:18799/healthz
-POST http://127.0.0.1:18799/internal/job-done
-```
-
-Authenticate with `X-Callback-Token` (or `Authorization: Bearer <token>`).
-The token is stored in `.callback_token` (mode `0600`, auto-generated). Set
-`OC_BG_CALLBACK_URL` / `OC_BG_CALLBACK_TOKEN_FILE` in the `oc-bg` environment
-to point at this endpoint; the callback wakes the agent to summarize the job
-and falls back to a direct report if the agent is busy or fails.
-
-## Tests
+跑测试：
 
 ```bash
 python3 -m pytest -q
-# or: python3 -m unittest discover -s tests -v
 ```
 
-The suite covers the original queue/callback behavior plus mock-server tests
-for QR login (including PIN/refresh/redirect/bind states), AES-128-ECB media,
-the `getuploadurl` contract and upload headers, the 1-hour `-14` backoff, and
-config/env fallback.
+---
 
-## Security and terms of use
+## 安全提醒
 
-- `config.json`, `state.json`, `.env*`, and `.callback_token` are gitignored.
-  Never commit bot tokens, WeChat user IDs, or callback tokens.
-- The callback server binds `127.0.0.1` only. Keep it behind the local host.
-- This project is an unofficial integration. You are responsible for complying
-  with Tencent/WeChat terms, applicable laws, and rate limits. The bot token
-  grants access to your account: treat it as a password and rotate it by
-  re-running `bridge.py login` if leaked.
-- Provided under the MIT License, without warranty.
+- `config.json`、`state.json`、`.env*`、`.callback_token` 都已写进 `.gitignore`，**永远不要**把机器人 token、微信用户 ID、回调 token 提交到仓库。
+- 机器人 token 等于你账号的钥匙，请当成密码保管；怀疑泄露就重新 `python3 bridge.py login` 换一个。
+- 本地回调只监听 `127.0.0.1`，请不要把它暴露到公网。
+
+---
+
+## 许可证
+
+MIT License，仅供参考使用，不提供任何担保。
