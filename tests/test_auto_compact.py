@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +45,7 @@ class AutoCompactTests(unittest.IsolatedAsyncioTestCase):
         os.environ["AGY_CALLBACK_TOKEN_FILE"] = str(self.tmp / "callback.token")
         self.transcript = self.tmp / "transcript.jsonl"
         self.transcript.write_bytes(b"x" * 16)
+        self.audit_path = self.tmp / "audit.log"
         cfg = {
             "token": "test-token",
             "base_url": "http://127.0.0.1:1",
@@ -52,6 +54,7 @@ class AutoCompactTests(unittest.IsolatedAsyncioTestCase):
             "agy_cwd": str(self.tmp),
             "proxy": "",
             "auto_compact_transcript": str(self.transcript),
+            "auto_compact_log_file": str(self.audit_path),
             "auto_compact_enabled": True,
             "auto_compact_turns": 3,
             "auto_compact_kb": 1,
@@ -215,6 +218,97 @@ class AutoCompactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pending["turns_since_compact"], 0)
         self.assertEqual(pending["consecutive_compact_failures"], 0)
         self.assertFalse(pending["auto_compact_paused"])
+
+    def _audit_text(self) -> str:
+        if not self.audit_path.exists():
+            return ""
+        return self.audit_path.read_text(encoding="utf-8")
+
+    def test_rotating_handler_created(self) -> None:
+        handlers = [
+            h
+            for h in self.b.audit_log.handlers
+            if isinstance(h, RotatingFileHandler)
+        ]
+        self.assertTrue(handlers)
+        handler = handlers[0]
+        self.assertEqual(handler.maxBytes, 1_000_000)
+        self.assertEqual(handler.backupCount, 3)
+        self.assertTrue(self.audit_path.exists())
+
+    async def test_auto_audit_start_and_done(self) -> None:
+        now = 60_000.0
+        self._idle(now)
+        self._st(turns_since_compact=3, last_compact_ts=0.0)
+        result = await self.b._auto_compact_tick(now=now)
+        self.assertTrue(result["ok"])
+        text = self._audit_text()
+        self.assertIn(
+            "event=auto_compact_start trigger=auto conv=conv-1 reason=turns",
+            text,
+        )
+        done = [ln for ln in text.splitlines() if "event=auto_compact_done" in ln]
+        self.assertEqual(len(done), 1)
+        self.assertIn("trigger=auto conv=conv-1", done[0])
+        self.assertIn("elapsed_s=", done[0])
+        self.assertIn("before_bytes=16", done[0])
+        self.assertIn("after_bytes=16", done[0])
+        self.assertIn("saved_bytes=0", done[0])
+
+    async def test_auto_audit_failed(self) -> None:
+        now = 61_000.0
+        self.b.acfg["cooldown_sec"] = 0
+        self._idle(now)
+        self._st(turns_since_compact=3, last_compact_ts=0.0)
+
+        async def failing_run_agy(prompt, conversation_id, timeout=None):
+            return {"status": "ERROR", "response": "", "error": "boom detail"}
+
+        self.b.run_agy = failing_run_agy  # type: ignore[assignment]
+        result = await self.b._auto_compact_tick(now=now)
+        self.assertFalse(result["ok"])
+        failed = [
+            ln
+            for ln in self._audit_text().splitlines()
+            if "event=auto_compact_failed" in ln
+        ]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("trigger=auto conv=conv-1", failed[0])
+        self.assertIn("elapsed_s=", failed[0])
+        self.assertIn("failures=1/2", failed[0])
+        self.assertIn("paused=False", failed[0])
+        self.assertIn("err=boom detail", failed[0])
+
+    async def test_manual_audit_reset(self) -> None:
+        self._st(turns_since_compact=9, last_compact_transcript_bytes=1)
+        passed = await self.b.dispatch_command("u1", "/compact", "")
+        self.assertFalse(passed)
+        lines = [
+            ln
+            for ln in self._audit_text().splitlines()
+            if "event=manual_compact_reset" in ln
+        ]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("trigger=manual conv=conv-1", lines[0])
+        self.assertIn("turns=9", lines[0])
+        self.assertIn("delta_bytes=15", lines[0])
+
+    async def test_audit_conv_id_truncated(self) -> None:
+        long_id = "12345678-aaaa-bbbb-cccc-dddddddddddd"
+        self.b.state.conversation_id = long_id
+        self.b.state.save()
+        now = 62_000.0
+        self.b.acfg["idle_sec"] = 0
+        self.b.acfg["cooldown_sec"] = 0
+        self._st(
+            turns_since_compact=3,
+            last_compact_ts=0.0,
+            last_activity_ts=now - 120.0,
+        )
+        await self.b._auto_compact_tick(now=now)
+        text = self._audit_text()
+        self.assertNotIn(long_id, text)
+        self.assertIn("conv=12345678", text)
 
     async def test_healthz_exposes_auto_compact(self) -> None:
         port = await self.b.start_callback_server(port=0)

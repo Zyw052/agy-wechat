@@ -15,6 +15,7 @@ state.json
 *.key
 
 # Logs and runtime data
+logs/
 *.log
 *.db
 *.sqlite

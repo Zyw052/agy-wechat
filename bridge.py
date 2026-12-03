@@ -24,6 +24,7 @@ import hmac
 import json
 import logging
 import os
+from logging.handlers import RotatingFileHandler
 import random
 import re
 import secrets
@@ -122,6 +123,59 @@ HELP_TEXT = (
 )
 
 LOG = logging.getLogger("agy-wechat")
+
+# Dedicated, low-volume audit trail for auto/manual compact events. This is
+# intentionally separate from the main journald logger so operators can tail a
+# small rotating file without scraping the full application log.
+AUTO_COMPACT_LOG_DEFAULT = BASE_DIR / "logs" / "auto_compact.log"
+AUTO_COMPACT_AUDIT_LOGGER = "agy_wechat.auto_compact"
+AUTO_COMPACT_AUDIT_MAX_BYTES = 1_000_000
+AUTO_COMPACT_AUDIT_BACKUPS = 3
+
+
+def resolve_auto_compact_log_path(cfg: dict[str, Any]) -> Path:
+    """Resolve the audit log path from env, config, or the default."""
+    raw = os.environ.get("AUTO_COMPACT_LOG_FILE") or cfg.get(
+        "auto_compact_log_file"
+    )
+    if raw is None or not str(raw).strip():
+        return AUTO_COMPACT_LOG_DEFAULT
+    return Path(str(raw)).expanduser()
+
+
+def build_auto_compact_audit_logger(path: Path | str | None = None) -> logging.Logger:
+    """Return the dedicated audit logger writing to a rotating file.
+
+    Safe to call repeatedly: a single RotatingFileHandler is kept per target
+    path and swapped if the configured path changes.
+    """
+    logger = logging.getLogger(AUTO_COMPACT_AUDIT_LOGGER)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    target = Path(path or AUTO_COMPACT_LOG_DEFAULT).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing: RotatingFileHandler | None = None
+    for handler in list(logger.handlers):
+        if not isinstance(handler, RotatingFileHandler):
+            logger.removeHandler(handler)
+            continue
+        if Path(handler.baseFilename).resolve() == target:
+            existing = handler
+        else:
+            logger.removeHandler(handler)
+            handler.close()
+    if existing is None:
+        existing = RotatingFileHandler(
+            str(target),
+            maxBytes=AUTO_COMPACT_AUDIT_MAX_BYTES,
+            backupCount=AUTO_COMPACT_AUDIT_BACKUPS,
+            encoding="utf-8",
+        )
+        existing.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+        )
+        logger.addHandler(existing)
+    return logger
 
 
 def load_json(path: Path, default: dict[str, Any]) -> dict[str, Any]:
@@ -1095,6 +1149,9 @@ class Bridge:
             or ""
         ).strip()
         self._auto_compact_task: asyncio.Task[None] | None = None
+        self.audit_log = build_auto_compact_audit_logger(
+            resolve_auto_compact_log_path(cfg)
+        )
 
     # -- per-chat serial queue ---------------------------------------------
 
@@ -1268,6 +1325,24 @@ class Bridge:
 
     # -- silent idle auto-compact ------------------------------------------
 
+    @staticmethod
+    def _audit_conv(conv_id: str | None) -> str:
+        """Truncate a conversation id to 8 chars for the audit log."""
+        return (conv_id or "none")[:8]
+
+    @staticmethod
+    def _audit_err(err: Any) -> str:
+        """Collapse an error to a short single-line token for the audit log."""
+        text = " ".join(str(err or "").split())
+        return (text[:120] or "unknown")
+
+    def _audit(self, msg: str, *args: Any) -> None:
+        """Emit one structured audit line; never let logging break the loop."""
+        try:
+            self.audit_log.info(msg, *args)
+        except Exception:  # noqa: BLE001
+            LOG.debug("auto-compact audit write failed", exc_info=True)
+
     def _conv_key(self) -> str:
         return (self.state.conversation_id or "").strip() or AUTO_COMPACT_PENDING_KEY
 
@@ -1430,6 +1505,9 @@ class Bridge:
                 self._agy_lock.release()
             return {"triggered": False, "reason": "queue_busy"}
 
+        audio_conv = self._audit_conv(conv_id)
+        before_bytes = size
+        trigger_reason = "turns" if turns >= cfg["turns"] else "delta"
         LOG.info(
             "auto-compact trigger conv=%s turns=%d delta=%d bytes (threshold %d/%d)",
             conv_id,
@@ -1438,6 +1516,16 @@ class Bridge:
             cfg["turns"],
             cfg["kb"] * 1024,
         )
+        self._audit(
+            "event=auto_compact_start trigger=auto conv=%s reason=%s "
+            "turns=%d delta_bytes=%d before_bytes=%d",
+            audio_conv,
+            trigger_reason,
+            turns,
+            delta,
+            before_bytes,
+        )
+        t_start = time.monotonic()
         try:
             result = await self.run_agy(
                 AUTO_COMPACT_PROMPT,
@@ -1446,20 +1534,31 @@ class Bridge:
             )
         except Exception as exc:  # noqa: BLE001
             LOG.warning("auto-compact run failed: %s", exc)
-            result = {"status": "ERROR", "response": ""}
+            result = {"status": "ERROR", "response": "", "error": str(exc)}
         finally:
             if acquired and self._agy_lock.locked():
                 self._agy_lock.release()
 
+        elapsed = max(0.0, time.monotonic() - t_start)
         status = str(result.get("status") or "").upper()
         ok = bool(result) and status not in ("ERROR", "TIMEOUT")
         if ok:
             st["turns_since_compact"] = 0
             st["consecutive_compact_failures"] = 0
             st["last_compact_ts"] = now
-            st["last_compact_transcript_bytes"] = self._transcript_size(conv_id)
+            after_bytes = self._transcript_size(conv_id)
+            st["last_compact_transcript_bytes"] = after_bytes
             self.state.save()
             LOG.info("auto-compact succeeded conv=%s", conv_id)
+            self._audit(
+                "event=auto_compact_done trigger=auto conv=%s elapsed_s=%.2f "
+                "before_bytes=%d after_bytes=%d saved_bytes=%d",
+                audio_conv,
+                elapsed,
+                before_bytes,
+                after_bytes,
+                before_bytes - after_bytes,
+            )
             return {"triggered": True, "ok": True, "reason": "compacted"}
 
         failures = int(st.get("consecutive_compact_failures") or 0) + 1
@@ -1467,19 +1566,31 @@ class Bridge:
         if failures >= cfg["max_failures"]:
             st["auto_compact_paused"] = True
         self.state.save()
+        paused = bool(st.get("auto_compact_paused"))
         LOG.warning(
             "auto-compact failed conv=%s failures=%d/%d paused=%s",
             conv_id,
             failures,
             cfg["max_failures"],
-            bool(st.get("auto_compact_paused")),
+            paused,
+        )
+        err_detail = result.get("error") or status or "unknown"
+        self._audit(
+            "event=auto_compact_failed trigger=auto conv=%s elapsed_s=%.2f "
+            "failures=%d/%d paused=%s err=%s",
+            audio_conv,
+            elapsed,
+            failures,
+            cfg["max_failures"],
+            paused,
+            self._audit_err(err_detail),
         )
         return {
             "triggered": True,
             "ok": False,
             "reason": "failed",
             "failures": failures,
-            "paused": bool(st.get("auto_compact_paused")),
+            "paused": paused,
         }
 
     async def auto_compact_loop(self) -> None:
@@ -1534,6 +1645,18 @@ class Bridge:
         if cmd == "/compact":
             # Manual compact: reset the silent auto-compact counters/baseline,
             # then let the command pass through to agy untouched.
+            key = self._conv_key()
+            conv_id = self._key_conv_id(key)
+            st = self._get_ac_state(key)
+            size = self._transcript_size(conv_id)
+            baseline = int(st.get("last_compact_transcript_bytes") or 0)
+            self._audit(
+                "event=manual_compact_reset trigger=manual conv=%s "
+                "turns=%d delta_bytes=%d",
+                self._audit_conv(conv_id),
+                int(st.get("turns_since_compact") or 0),
+                max(0, size - baseline),
+            )
             self._reset_auto_compact(mark_compact=True)
             return False
         # /compact and unknown slash commands pass through to agy untouched.
@@ -2150,6 +2273,16 @@ class Bridge:
             len(self.whitelist),
             self.state.conversation_id or "new",
             sum(len(v) for v in self.state.pending_replies.values()),
+        )
+        self._audit(
+            "event=startup enabled=%s turns_threshold=%d kb_threshold=%d "
+            "idle_s=%g cooldown_s=%g max_failures=%d",
+            "true" if self.acfg["enabled"] else "false",
+            self.acfg["turns"],
+            self.acfg["kb"],
+            self.acfg["idle_sec"],
+            self.acfg["cooldown_sec"],
+            self.acfg["max_failures"],
         )
         try:
             await self.start_callback_server()
